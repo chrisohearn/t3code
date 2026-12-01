@@ -2,6 +2,8 @@
 
 This fork follows `pingdotgg/t3code` stable release tags (see Upstream sync and releases). Its integration branch is `integration/mcp-events-20261109`, and the live server on Chris's machine runs its fork preview releases. Keep fork changes small and in fork-only files where possible, so upstream merges stay cheap.
 
+For CEW follow-up drain work in this fork, read the [source-only factory grant](docs/factory-grant.md) from the authenticated `integration/mcp-events-20261109` branch before issue selection or source work.
+
 ## Database migrations
 
 Upstream owns every id in `effect_sql_migrations`. Effect's migrator skips every id up to the highest recorded one, so a fork migration that takes an upstream id silently blocks upstream's migration with that id, and upstream builds then refuse to start on the database.
