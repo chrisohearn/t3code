@@ -1949,8 +1949,13 @@ export const layer: Layer.Layer<
               handoff.toProviderThreadId === providerThread.id &&
               handoff.strategy === "manual_context",
           );
+        const resumeAttempted = !(
+          uncertainDelivery ||
+          nativeSessionLacksKeptTurns ||
+          rejectedHistory
+        );
         const resumed = yield* Effect.result(
-          uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory
+          !resumeAttempted
             ? Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: session.driver,
@@ -2024,7 +2029,7 @@ export const layer: Layer.Layer<
         // cannot tell busy from gone. A fresh session could repeat the cut turn beside it.
         if (
           resumed._tag === "Failure" &&
-          !uncertainDelivery &&
+          resumeAttempted &&
           run.restartContinuationOfRunId !== undefined &&
           session.canResumeAfterRestart === true
         ) {

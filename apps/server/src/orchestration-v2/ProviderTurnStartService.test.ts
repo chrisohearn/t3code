@@ -476,7 +476,11 @@ it.each([
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly manualContinuation?: boolean;
-  readonly restartContinuation?: { readonly canResumeAfterRestart: boolean };
+  readonly restartContinuation?: {
+    readonly canResumeAfterRestart: boolean;
+    /** The newest accepted turn on the native session was rolled back, and the agent cannot truncate. */
+    readonly lacksKeptTurns?: boolean;
+  };
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
   readonly nativeGoals?: boolean;
@@ -992,6 +996,59 @@ function makeLocalCommandHarness(input: {
       ),
     };
   }
+  if (input.restartContinuation?.lacksKeptTurns === true) {
+    const keptAttemptId = RunAttemptId.make("kept-attempt");
+    const rolledBackAttemptId = RunAttemptId.make("rolled-back-attempt");
+    const priorRun = (
+      id: string,
+      ordinal: number,
+      status: "completed" | "rolled_back",
+      attempt: RunAttemptId,
+    ) => ({
+      ...run,
+      id: RunId.make(id),
+      ordinal,
+      status,
+      activeAttemptId: attempt,
+      providerThreadId,
+    });
+    const priorAttempt = (id: RunAttemptId, runIdValue: string) => ({
+      ...projection.attempts[0]!,
+      id,
+      runId: RunId.make(runIdValue),
+      providerThreadId,
+      status: "completed" as const,
+    });
+    const priorTurn = (id: string, attempt: RunAttemptId, ordinal: number) => ({
+      id: ProviderTurnId.make(id),
+      providerThreadId,
+      nodeId: rootNodeId,
+      runAttemptId: attempt,
+      ordinal,
+      nativeTurnRef: null,
+      status: "completed" as const,
+      startedAt: now,
+      completedAt: now,
+    });
+    projection = {
+      ...projection,
+      runs: [
+        priorRun("kept-run", 0, "completed", keptAttemptId),
+        priorRun("rolled-back-run", 1, "rolled_back", rolledBackAttemptId),
+        ...projection.runs,
+      ],
+      attempts: [
+        priorAttempt(keptAttemptId, "kept-run"),
+        priorAttempt(rolledBackAttemptId, "rolled-back-run"),
+        ...projection.attempts,
+      ],
+      providerTurns: [
+        ...projection.providerTurns,
+        priorTurn("kept-turn", keptAttemptId, 0),
+        priorTurn("rolled-back-turn", rolledBackAttemptId, 1),
+      ],
+    };
+  }
   const earlierRunId = RunId.make("earlier-native-run");
   const roleText =
     "You are the inbox. Reply only 'Queued for Jarvis: <summary>' and never use tools.";
@@ -1268,7 +1325,22 @@ function makeLocalCommandHarness(input: {
       : input.interruptOpen === true
         ? Effect.interrupt
         : "historyReadFailureAfterFallback" in input || "resumeFailure" in input
-          ? Effect.succeed({ ...resumeFallbackSession, providerSession } as never)
+          ? Effect.succeed({
+              ...resumeFallbackSession,
+              providerSession:
+                input.restartContinuation?.lacksKeptTurns === true
+                  ? {
+                      ...providerSession,
+                      capabilities: {
+                        ...providerSession.capabilities,
+                        checkpointing: {
+                          ...providerSession.capabilities.checkpointing,
+                          providerCanRollbackConversation: false,
+                        },
+                      },
+                    }
+                  : providerSession,
+            } as never)
           : "ensureThreadFailure" in input
             ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
             : "openFailure" in input
@@ -3710,6 +3782,27 @@ for (const canResumeAfterRestart of [true, false]) {
       }),
   );
 }
+
+effectIt.effect(
+  "falls back for a restart continuation whose native session lost the kept turns",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        restartContinuation: { canResumeAfterRestart: true, lacksKeptTurns: true },
+        resumeFailure: new ProviderAdapter.ProviderAdapterResumeThreadError({
+          driver: ProviderDriverKind.make("acp"),
+          providerSessionId: ProviderSessionId.make("new-provider-session"),
+          providerThreadId: ProviderThreadId.make("new-provider-thread"),
+          cause: new Error("Internal error"),
+        }),
+      });
+
+      yield* Effect.exit(harness.start);
+
+      expect(harness.fallbackEnsureThread).toHaveBeenCalledOnce();
+    }),
+);
 
 effectIt.effect("does not mistake a failed state read for a superseded run", () =>
   Effect.gen(function* () {
