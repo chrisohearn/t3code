@@ -2031,8 +2031,13 @@ export const layer: Layer.Layer<
           resumed._tag === "Failure" &&
           resumeAttempted &&
           run.restartContinuationOfRunId !== undefined &&
+          !noteContinuation &&
           session.canResumeAfterRestart === true
         ) {
+          // An actionable refusal, such as a model the agent no longer accepts, keeps its own remedy.
+          if (knownProviderFailureMessage(resumed.failure) !== undefined) {
+            return yield* loadFromProvider(Effect.fail(resumed.failure));
+          }
           return yield* loadFromProvider(
             Effect.fail(
               new ProviderAdapter.ProviderAdapterThreadInUseError({

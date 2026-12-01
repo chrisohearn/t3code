@@ -480,6 +480,8 @@ function makeLocalCommandHarness(input: {
     readonly canResumeAfterRestart: boolean;
     /** The newest accepted turn on the native session was rolled back, and the agent cannot truncate. */
     readonly lacksKeptTurns?: boolean;
+    /** The cut run only left a restart note to deliver (cancelled background work), no cut turn. */
+    readonly noteOnly?: boolean;
   };
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -1046,6 +1048,24 @@ function makeLocalCommandHarness(input: {
         ...projection.providerTurns,
         priorTurn("kept-turn", keptAttemptId, 0),
         priorTurn("rolled-back-turn", rolledBackAttemptId, 1),
+      ],
+    };
+  }
+  if (input.restartContinuation?.noteOnly === true) {
+    projection = {
+      ...projection,
+      runs: [
+        {
+          ...run,
+          id: RunId.make("cut-run"),
+          ordinal: 1,
+          status: "completed" as const,
+          providerThreadId,
+          restartCancelledBackgroundWork: [
+            { kind: "shell" as const, label: "sleep 25", awaited: true as const },
+          ],
+        },
+        ...projection.runs,
       ],
     };
   }
@@ -3802,6 +3822,53 @@ effectIt.effect(
 
       expect(harness.fallbackEnsureThread).toHaveBeenCalledOnce();
     }),
+);
+
+effectIt.effect("falls back for a restart continuation that only delivers a restart note", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      restartContinuation: { canResumeAfterRestart: true, noteOnly: true },
+      resumeFailure: new ProviderAdapter.ProviderAdapterResumeThreadError({
+        driver: ProviderDriverKind.make("acp"),
+        providerSessionId: ProviderSessionId.make("new-provider-session"),
+        providerThreadId: ProviderThreadId.make("new-provider-thread"),
+        cause: new Error("Internal error"),
+      }),
+    });
+
+    yield* Effect.exit(harness.start);
+
+    expect(harness.fallbackEnsureThread).toHaveBeenCalledOnce();
+  }),
+);
+
+effectIt.effect("keeps an actionable resume refusal for a restart continuation", () =>
+  Effect.gen(function* () {
+    const refusal = Object.assign(
+      new Error(
+        'The agent did not accept the model "gone". Choose another model for this provider, then retry.',
+      ),
+      { _tag: "AcpModelSelectionError" },
+    );
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      restartContinuation: { canResumeAfterRestart: true },
+      resumeFailure: new ProviderAdapter.ProviderAdapterResumeThreadError({
+        driver: ProviderDriverKind.make("acp"),
+        providerSessionId: ProviderSessionId.make("new-provider-session"),
+        providerThreadId: ProviderThreadId.make("new-provider-thread"),
+        cause: refusal,
+      }),
+    });
+
+    yield* Effect.exit(harness.start);
+
+    expect(harness.fallbackEnsureThread).not.toHaveBeenCalled();
+    expect(harness.projection().turnItems).toMatchObject([
+      { type: "error", failure: { message: refusal.message } },
+    ]);
+  }),
 );
 
 effectIt.effect("does not mistake a failed state read for a superseded run", () =>
