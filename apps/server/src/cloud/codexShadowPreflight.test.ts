@@ -3,12 +3,51 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { CodexSettings } from "@t3tools/contracts";
 import { unmanagedProviders } from "../policy/managedProviders.ts";
 import { unmanagedSettings } from "../policy/managedSettings.ts";
+import {
+  materializeCodexShadowHome,
+  resolveCodexHomeLayout,
+} from "../provider/Drivers/CodexHomeLayout.ts";
 import { inspectConfiguredCodexShadowHomes } from "./codexShadowPreflight.ts";
+
+const decodeCodexSettings = Schema.decodeSync(CodexSettings);
+
+// Windows ignores the mode, and root reads and writes regardless of it.
+const permissionsApply =
+  symlinksSupported &&
+  HostProcess.Platform.defaultValue() !== "win32" &&
+  HostProcess.Username.defaultValue() !== "root";
+
+const withMode = <A, E, R>(target: string, mode: number, effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    yield* fileSystem.chmod(target, mode);
+    return yield* effect.pipe(Effect.ensuring(fileSystem.chmod(target, 0o755).pipe(Effect.orDie)));
+  });
+
+// One configured instance whose shadow setup has already linked to the shared home.
+const prepareLinkedShadow = Effect.fn("prepareLinkedShadow")(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-state-" });
+  const sharedHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-codex-shared-" });
+  const shadowHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-codex-shadow-" });
+  const config = { homePath: sharedHome, shadowHomePath: shadowHome };
+  yield* fileSystem.writeFileString(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({ providerInstances: { codex_work: { driver: "codex", config } } }),
+  );
+  const layout = yield* resolveCodexHomeLayout(decodeCodexSettings(config));
+  yield* materializeCodexShadowHome(layout, { sqliteHome: sharedHome });
+  expect(yield* inspectConfiguredCodexShadowHomes(stateDir)).toMatchObject({ status: "ready" });
+  return { stateDir, sharedHome, shadowHome };
+});
 
 it.layer(NodeServices.layer)("inspectConfiguredCodexShadowHomes", (it) => {
   describe("Codex shadow homes", () => {
@@ -356,59 +395,110 @@ it.layer(NodeServices.layer)("inspectConfiguredCodexShadowHomes", (it) => {
         }),
     );
 
-    it.effect.skipIf(
-      !symlinksSupported ||
-        HostProcess.Platform.defaultValue() === "win32" ||
-        HostProcess.Username.defaultValue() === "root",
-    )("marks a shared memories_v2 link not-ready when its shadow directory is read-only", () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-state-" });
-        const sharedHome = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3code-codex-shared-",
-        });
-        const shadowHome = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3code-codex-shadow-",
-        });
-        const sharedMemories = path.join(sharedHome, "memories_v2");
-        const shadowMemories = path.join(shadowHome, "memories_v2");
-        yield* fileSystem.makeDirectory(sharedMemories);
-        yield* fileSystem.symlink(sharedMemories, shadowMemories);
-        yield* fileSystem.writeFileString(
-          path.join(stateDir, "settings.json"),
-          JSON.stringify({
-            providerInstances: {
-              codex_work: {
-                driver: "codex",
-                config: { homePath: sharedHome, shadowHomePath: shadowHome },
-              },
+    it.effect.skipIf(!permissionsApply)(
+      "marks a shared memories_v2 link not-ready when its shadow directory is read-only",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, sharedHome, shadowHome } = yield* prepareLinkedShadow();
+          const sharedMemories = path.join(sharedHome, "memories_v2");
+          const shadowMemories = path.join(shadowHome, "memories_v2");
+          yield* fileSystem.makeDirectory(sharedMemories);
+          yield* fileSystem.symlink(sharedMemories, shadowMemories);
+
+          const report = yield* withMode(
+            shadowHome,
+            0o555,
+            inspectConfiguredCodexShadowHomes(stateDir),
+          );
+
+          expect(report.status).toBe("not-ready");
+          expect(report.instances).toEqual([
+            {
+              instanceId: "codex_work",
+              shadowHomePath: shadowHome,
+              status: "not-ready",
+              conflicts: [
+                {
+                  entryName: "memories_v2",
+                  path: shadowMemories,
+                  autoSettle: false,
+                },
+              ],
             },
-          }),
-        );
-        yield* fileSystem.chmod(shadowHome, 0o555);
+          ]);
+          expect(yield* fileSystem.readLink(shadowMemories)).toBe(sharedMemories);
+        }),
+    );
 
-        const report = yield* inspectConfiguredCodexShadowHomes(stateDir).pipe(
-          Effect.ensuring(fileSystem.chmod(shadowHome, 0o755).pipe(Effect.orDie)),
-        );
+    it.effect.skipIf(!permissionsApply)(
+      "is not ready when setup cannot list a local thread-writer-locks directory",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, shadowHome } = yield* prepareLinkedShadow();
+          const locks = path.join(shadowHome, "thread-writer-locks");
+          yield* fileSystem.remove(locks);
+          yield* fileSystem.makeDirectory(locks);
 
-        expect(report.status).toBe("not-ready");
-        expect(report.instances).toEqual([
-          {
-            instanceId: "codex_work",
-            shadowHomePath: shadowHome,
-            status: "not-ready",
-            conflicts: [
-              {
-                entryName: "memories_v2",
-                path: shadowMemories,
-                autoSettle: false,
-              },
-            ],
-          },
-        ]);
-        expect(yield* fileSystem.readLink(shadowMemories)).toBe(sharedMemories);
-      }),
+          const report = yield* withMode(locks, 0o000, inspectConfiguredCodexShadowHomes(stateDir));
+
+          expect(report.status).toBe("not-ready");
+          expect(report.instances).toEqual([
+            {
+              instanceId: "codex_work",
+              shadowHomePath: shadowHome,
+              status: "not-ready",
+              conflicts: [{ entryName: "thread-writer-locks", path: locks, autoSettle: false }],
+              detail: expect.stringContaining(locks),
+            },
+          ]);
+        }),
+    );
+
+    it.effect.skipIf(!permissionsApply)(
+      "is not ready for a read-only shadow only when setup must add or replace a link",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, sharedHome, shadowHome } = yield* prepareLinkedShadow();
+          const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            withMode(shadowHome, 0o555, effect);
+          // Setup keeps a local lock directory that still holds a thread lock.
+          const locks = path.join(shadowHome, "thread-writer-locks");
+          yield* fileSystem.remove(locks);
+          yield* fileSystem.makeDirectory(locks);
+          yield* fileSystem.writeFileString(path.join(locks, "thread.lock"), "");
+          expect(yield* inspectConfiguredCodexShadowHomes(stateDir)).toMatchObject({
+            status: "ready",
+          });
+          expect(yield* readOnly(inspectConfiguredCodexShadowHomes(stateDir))).toMatchObject({
+            status: "ready",
+          });
+
+          yield* fileSystem.writeFileString(path.join(sharedHome, "config.toml"), "shared");
+          const report = yield* readOnly(inspectConfiguredCodexShadowHomes(stateDir));
+
+          expect(report.status).toBe("not-ready");
+          expect(report.instances).toEqual([
+            {
+              instanceId: "codex_work",
+              shadowHomePath: shadowHome,
+              status: "not-ready",
+              conflicts: [
+                {
+                  entryName: "config.toml",
+                  path: path.join(shadowHome, "config.toml"),
+                  autoSettle: false,
+                },
+              ],
+              detail: expect.stringContaining("not writable"),
+            },
+          ]);
+        }),
     );
 
     it.effect("is ready when there is no settings file", () =>

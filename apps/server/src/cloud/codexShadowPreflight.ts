@@ -137,6 +137,7 @@ export const inspectConfiguredCodexShadowHomes = Effect.fn("inspectConfiguredCod
       const shadowHomePath = layout.effectiveHomePath;
       const inspected = yield* inspectCodexShadowHome(layout, {
         sqliteHome: withCodexSqliteHome(layout, environment).CODEX_SQLITE_HOME,
+        checkAccess: true,
       }).pipe(Effect.result);
       if (inspected._tag === "Failure") {
         instances.push({
@@ -153,6 +154,19 @@ export const inspectConfiguredCodexShadowHomes = Effect.fn("inspectConfiguredCod
         path: entryPath,
         autoSettle,
       }));
+      const detail = [
+        ...new Set(
+          inspected.success.flatMap((conflict) =>
+            conflict.reason === "unreadable"
+              ? [`Setup cannot list '${conflict.path}' to replace it with a shared link.`]
+              : conflict.reason === "readOnlyShadow"
+                ? [
+                    "The shadow home is not writable, so setup cannot add or replace its shared links.",
+                  ]
+                : [],
+          ),
+        ),
+      ].join(" ");
       instances.push({
         instanceId,
         shadowHomePath,
@@ -163,6 +177,7 @@ export const inspectConfiguredCodexShadowHomes = Effect.fn("inspectConfiguredCod
               ? "auto-settle"
               : "not-ready",
         conflicts,
+        ...(detail.length > 0 ? { detail } : {}),
       });
     }
     return {

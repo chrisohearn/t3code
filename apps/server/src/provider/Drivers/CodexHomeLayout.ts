@@ -520,6 +520,8 @@ export interface CodexShadowHomeConflict {
   readonly sqliteFiles: ReadonlyArray<string> | undefined;
   /** Materializing moves it aside because Codex opens its databases in the shared home. */
   readonly autoSettle: boolean;
+  /** Set when a permission, not the entry itself, keeps setup from linking it. */
+  readonly reason?: "unreadable" | "readOnlyShadow";
 }
 
 // Real paths see through symlinked parents, and on Windows the native call returns the stored case.
@@ -537,6 +539,12 @@ const sameDirectory = Effect.fnUntraced(function* (
   );
 });
 
+const isWritable = (fileSystem: FileSystem.FileSystem, directory: string) =>
+  fileSystem.access(directory, { writable: true }).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+
 // Renaming out of the shadow into a sibling backup needs both directories writable and on one filesystem.
 const backupParentAccepts = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
@@ -544,16 +552,11 @@ const backupParentAccepts = Effect.fnUntraced(function* (
   effectiveHomePath: string,
 ) {
   const parent = path.dirname(effectiveHomePath);
-  const writable = (directory: string) =>
-    fileSystem.access(directory, { writable: true }).pipe(
-      Effect.as(true),
-      Effect.orElseSucceed(() => false),
-    );
   const [shadowInfo, parentInfo, shadowWritable, parentWritable] = yield* Effect.all([
     fileSystem.stat(effectiveHomePath).pipe(Effect.option),
     fileSystem.stat(parent).pipe(Effect.option),
-    writable(effectiveHomePath),
-    writable(parent),
+    isWritable(fileSystem, effectiveHomePath),
+    isWritable(fileSystem, parent),
   ]);
   return (
     shadowWritable &&
@@ -613,10 +616,14 @@ const removeSharedMemoriesV2Link = Effect.fn("CodexHomeLayout.removeSharedMemori
   },
 );
 
-/** Read-only: what materializing this shadow home would have to move aside or refuse. */
+/**
+ * Read-only: what materializing this shadow home would have to move aside or refuse.
+ * `checkAccess` also reports links setup would fail to list, add or replace; setup leaves it off
+ * and meets those failures itself.
+ */
 export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(function* (
   layout: CodexHomeLayout,
-  options: { readonly sqliteHome: string | undefined },
+  options: { readonly sqliteHome: string | undefined; readonly checkAccess?: boolean },
 ): Effect.fn.Return<
   ReadonlyArray<CodexShadowHomeConflict>,
   CodexShadowHomeError,
@@ -653,6 +660,11 @@ export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(functi
     path.isAbsolute(options.sqliteHome) &&
     (yield* sameDirectory(fileSystem, path, options.sqliteHome, layout.sharedHomePath)) &&
     (yield* backupParentAccepts(fileSystem, path, effectiveHomePath));
+  // Setup creates a missing shadow; only an existing one can refuse new links.
+  const shadowReadOnly =
+    options.checkAccess === true &&
+    (yield* fileSystem.exists(effectiveHomePath).pipe(Effect.orElseSucceed(() => false))) &&
+    !(yield* isWritable(fileSystem, effectiveHomePath));
   const conflicts: Array<CodexShadowHomeConflict> = [];
   // ensureShadowAuthIsPrivate refuses this one; nothing moves it aside.
   const authPath = path.join(effectiveHomePath, "auth.json");
@@ -671,34 +683,76 @@ export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(functi
   }
   const sharedMemoriesV2Link = yield* sharedMemoriesV2LinkPath(context);
   if (sharedMemoriesV2Link !== undefined) {
-    const shadowDirectoryWritable = yield* fileSystem
-      .access(effectiveHomePath, { writable: true })
-      .pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
     conflicts.push({
       entryName: "memories_v2",
       path: sharedMemoriesV2Link,
       sqliteFiles: undefined,
-      autoSettle: shadowDirectoryWritable,
+      autoSettle: yield* isWritable(fileSystem, effectiveHomePath),
     });
   }
   for (const entryName of shadowLinkEntryNames(sharedEntryNames)) {
     if (PRIVATE_ENTRY_NAMES.has(entryName)) continue;
     const entryPath = path.join(effectiveHomePath, entryName);
     const state = yield* readLinkState({ ...context, entryName, linkPath: entryPath });
-    if (REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(entryName)) {
+    const target = path.join(layout.sharedHomePath, entryName);
+    // Mirrors when ensureSymlink adds a link or replaces the entry with one.
+    let relinks =
+      state._tag === "Missing" ||
+      (state._tag === "Symlink" && path.resolve(effectiveHomePath, state.target) !== target);
+    if (
+      shadowReadOnly &&
+      relinks &&
+      state._tag === "Symlink" &&
+      SQLITE_DATABASE_PATTERN.test(entryName)
+    ) {
+      for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+        const sidecar = `${entryName}${suffix}`;
+        const sidecarState = yield* readLinkState({
+          ...context,
+          entryName: sidecar,
+          linkPath: `${entryPath}${suffix}`,
+        });
+        if (sidecarState._tag !== "Missing") relinks = false;
+      }
+    }
+    if (REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(entryName) && state._tag === "NotSymlink") {
+      relinks = true;
       // ensureSymlink lists a local thread-writer-locks before replacing it.
-      if (state._tag === "NotSymlink" && entryName === "thread-writer-locks") {
+      if (entryName === "thread-writer-locks") {
         const info = yield* fileSystem.stat(entryPath).pipe(Effect.option);
         if (Option.isNone(info) || info.value.type !== "Directory") {
           conflicts.push({ entryName, path: entryPath, sqliteFiles: undefined, autoSettle: false });
+          continue;
+        }
+        if (options.checkAccess === true) {
+          const lockNames = yield* fileSystem.readDirectory(entryPath).pipe(Effect.option);
+          if (Option.isNone(lockNames)) {
+            conflicts.push({
+              entryName,
+              path: entryPath,
+              sqliteFiles: undefined,
+              autoSettle: false,
+              reason: "unreadable",
+            });
+            continue;
+          }
+          relinks = !lockNames.value.some(
+            (name) => name.endsWith(".lock") && name !== ".coordination.lock",
+          );
         }
       }
+    }
+    if (relinks && shadowReadOnly) {
+      conflicts.push({
+        entryName,
+        path: entryPath,
+        sqliteFiles: undefined,
+        autoSettle: false,
+        reason: "readOnlyShadow",
+      });
       continue;
     }
-    if (state._tag !== "NotSymlink") continue;
+    if (REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(entryName) || state._tag !== "NotSymlink") continue;
     const entryInfo = yield* fileSystem.stat(entryPath).pipe(Effect.option);
     // Only a regular file is a database; a directory named *.sqlite stays a plain conflict.
     if (
