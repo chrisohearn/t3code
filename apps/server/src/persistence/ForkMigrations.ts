@@ -185,8 +185,8 @@ const readForkHistory = Effect.gen(function* () {
 
 const runForkMigrator = Migrator.make({});
 
-/** Runs pending fork migrations. Call after upstream's migrations and the history repair. */
-export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
+/** Fails when the fork-table history would make the fork migrator skip a migration. Read-only. */
+export const assertForkHistoryIntact = Effect.fn("assertForkHistoryIntact")(function* () {
   const problems = forkHistoryProblems(yield* readForkHistory);
   if (problems.length > 0) {
     return yield* new Migrator.MigrationError({
@@ -194,6 +194,11 @@ export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
       message: `This database's fork migration history would skip fork migrations: ${problems.join(", ")}. It was probably written by a different fork build.`,
     });
   }
+});
+
+/** Runs pending fork migrations. Call after upstream's migrations and the history repair. */
+export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
+  yield* assertForkHistoryIntact();
   return yield* runForkMigrator({
     table: FORK_MIGRATIONS_TABLE,
     loader: Migrator.fromRecord(
