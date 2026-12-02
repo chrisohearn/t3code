@@ -3968,20 +3968,54 @@ it.effect("two paused runs with different limits in one pool both go on once res
 
 it.effect("one run moving sends a watcher an update about that run, not the whole list", () =>
   Effect.gen(function* () {
-    const { boot } = yield* harness();
+    const exposed = exposedStore();
+    const { boot, clock } = yield* harness(exposed.layer);
     yield* boot(
       Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
-        // Half the other runs wait at a gate, half wait on a question to a person.
-        const park = (from: number, to: number) =>
-          Effect.forEach(
-            Array.from({ length: to - from }, (_, i) => from + i),
-            (i) =>
-              i % 2 === 0
-                ? workflows.start("gate", { gate: "south" }, { idempotencyKey: `visit/${i}` })
-                : workflows.start("sorter", { tags: [] }, { idempotencyKey: `asked/${i}` }),
-            { discard: true },
+        const store = yield* exposed.store;
+        // The watch reads persisted state. Seed the background runs there and let the two
+        // moving runs use the real engine, including both ways of waking a wait.
+        const park = Effect.fnUntraced(function* (from: number, to: number) {
+          yield* clock.close;
+          yield* Effect.gen(function* () {
+            for (let i = from; i < to; i++) {
+              const runId = `parked/${i}`;
+              const question = i % 2 !== 0;
+              const workflow = question ? "sorter" : "gate";
+              const name = question ? "sort" : "through";
+              yield* store.runStarted({
+                runId,
+                workflow,
+                version: 1,
+                engineTag: `${workflow}@1`,
+                idempotencyKey: runId,
+                input: question ? { tags: [] } : { gate: "south" },
+              });
+              yield* store.runStatus(runId, "waiting", name);
+              yield* store.waitOpened({
+                runId,
+                name,
+                workflow,
+                key: question ? undefined : "south",
+                token: runId,
+                schemaJson: "{}",
+                requestJson: question ? '{"title":"Sort?","choices":["Yes","No"]}' : null,
+                watchJson: null,
+                deadline: null,
+              });
+            }
+          }).pipe(Effect.ensuring(clock.open));
+          const snapshot = Option.getOrThrow(yield* Stream.runHead(workflows.watch));
+          assert.lengthOf(
+            snapshot.runs.filter((run) => run.runId.startsWith("parked/")),
+            to,
           );
+          assert.lengthOf(
+            snapshot.questions.filter((question) => question.runId.startsWith("parked/")),
+            to / 2,
+          );
+        });
         // The size of the first update a watcher gets after `mover` ends, let through a gate or
         // by its question being answered.
         const updateWhen = Effect.fnUntraced(function* (mover: string, by: "signal" | "answer") {
