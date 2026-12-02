@@ -708,6 +708,41 @@ EOF
   [[ ! -e "$SNAPSHOT_ADMISSION_FENCE" ]] || fail 'previous-boot fence remained closed'
   pass 'admission fence recovery distinguishes a live process incarnation from PID reuse and reboot'
 
+  admission_listener=$(service_listener_pid)
+  admission_token="$SNAPSHOT_ADMISSION_ACTIVE/incarnation.json"
+  write_admission_token() { printf '%s\n' "$1" >"$admission_token"; chmod 600 "$admission_token"; }
+  bound_admission_token() {
+    jq -cn --arg pid "$1" --arg bootId "$2" --arg startTicks "$3" \
+      '{pid:($pid|tonumber),bootId:$bootId,startTicks:$startTicks}'
+  }
+  write_admission_token "$(bound_admission_token "$fence_owner_pid" "$fence_owner_boot_id" "$fence_owner_start_ticks")"
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 1 && -f "$admission_token" ]] || \
+    fail 'a token bound to a live process incarnation was not counted active'
+  write_admission_token "$(bound_admission_token "$fence_owner_pid" "$fence_owner_boot_id" 0)"
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+    fail 'a token whose PID was reused kept the snapshot drain blocked'
+  write_admission_token "$(bound_admission_token "$fence_owner_pid" 00000000-0000-0000-0000-000000000000 "$fence_owner_start_ticks")"
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+    fail 'a token from a previous boot kept the snapshot drain blocked'
+  write_admission_token "{\"pid\":$admission_listener}"
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 1 && -f "$admission_token" ]] || \
+    fail 'a pid-only token held by the verified listener was not counted active'
+  write_admission_token "{\"pid\":$fence_owner_pid}"
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+    fail 'a pid-only token for a reused PID kept the snapshot drain blocked'
+  write_admission_token "{\"pid\":$fence_owner_pid}"
+  [[ "$(snapshot_admission_active_count 0)" == 1 && -f "$admission_token" ]] || \
+    fail 'a live pid-only token was dropped without a verified listener'
+  write_admission_token '{"pid":2000000000}'
+  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+    fail 'a pid-only token for an exited process was not cleaned up'
+  write_admission_token "{\"pid\":$fence_owner_pid,\"bootId\":\"$fence_owner_boot_id\"}"
+  if snapshot_admission_active_count "$admission_listener" >/dev/null; then
+    fail 'a partially bound admission token was accepted'
+  fi
+  rm -f -- "$admission_token"
+  pass 'admission tokens stay active only for their live process incarnation'
+
   active_version() { echo "$sim_version"; }
   is_trusted() { return 0; }
   is_healthy() { return 0; }
@@ -960,8 +995,8 @@ for path in sys.argv[1:]:
   ) &
   admission_pid=$!
   admission_token="$SNAPSHOT_ADMISSION_ACTIVE/$admission_pid-regression.json"
-  printf '{"pid":%s}\n' "$admission_pid" >"$admission_token"
-  chmod 600 "$admission_token"
+  admission_start_ticks=$(snapshot_process_start_ticks "$admission_pid") || fail 'could not read the admitted command incarnation'
+  write_admission_token "$(bound_admission_token "$admission_pid" "$fence_owner_boot_id" "$admission_start_ticks")"
   (cmd_snapshot snapshot-op before-stock-switch >"$root/snapshot-fenced-census.out" 2>&1) &
   snapshot_guard_pid=$!
   for ((i=0; i<100; i++)); do
