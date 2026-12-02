@@ -2264,6 +2264,14 @@ describe("mobile composer drafts", () => {
     };
     rememberModelOptions(picked.instanceId, picked.model, picked.options);
     expect(withRememberedModelOptions(picked).options).toEqual(picked.options);
+    const optedOut = {
+      ...picked,
+      options: [
+        { id: "effort", value: "high" },
+        { id: "ultracode", value: false },
+      ],
+    };
+    expect(withRememberedModelOptions(optedOut).options).toEqual(optedOut.options);
     expect(withRememberedModelOptions({ ...picked, options: [] }).options).toEqual([
       { id: "effort", value: "high" },
     ]);
