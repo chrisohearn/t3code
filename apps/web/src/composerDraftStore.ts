@@ -3288,9 +3288,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               return state;
             }
             const current = state.stickyModelSelectionByProvider[normalized.instanceId];
-            // Model-only updates omit options; preserve sticky traits across model switches and new chats.
+            // An explicit pick can become optionless after Ultracode is removed.
             const nextSelection =
-              normalized.options !== undefined
+              picked?.options !== undefined
                 ? normalized
                 : createModelSelection(normalized.instanceId, normalized.model, current?.options);
             const nextMap: Partial<Record<ProviderInstanceId, ModelSelection>> = {
