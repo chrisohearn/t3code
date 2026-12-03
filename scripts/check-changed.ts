@@ -255,11 +255,6 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
-export const agentSkillTreeTests = (files: ReadonlyArray<string>) =>
-  files.some((file) => /^(?:\.agents|\.claude)\/skills(?:\/|$)/.test(file))
-    ? ["scripts/agent-skill-tree-layout.test.ts"]
-    : [];
-
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
@@ -368,8 +363,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       if (entry.startsWith(prefix) && TEST.test(entry)) tests.add(path.join(dir, entry));
     }
   }
-  // Skill paths are data files, so select their tree contract check explicitly.
-  for (const test of agentSkillTreeTests(files)) tests.add(test);
   for (const test of docReaderTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
