@@ -6005,6 +6005,7 @@ describe("orchestration v2 provider switching", () => {
     "immediate-fast-off",
     "immediate-fast-omitted",
     "immediate-different",
+    "immediate-replaces-pick",
   ] as const)("keeps queued %s routing safe while its requested account is cooling", (kind) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6070,6 +6071,17 @@ describe("orchestration v2 provider switching", () => {
             },
           );
           if (immediate) {
+            if (kind === "immediate-replaces-pick") {
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make("command:immediate-cooldown:pick"),
+                threadId,
+                modelSelection: CLAUDE_MODEL_SELECTION,
+              });
+              const picked = yield* orchestrator.getThreadProjection(threadId);
+              assert.isTrue(picked.thread.bypassProviderCooldown);
+              assert.isNotOk(picked.thread.scheduledModelSelection);
+            }
             yield* armCooldown;
             yield* orchestrator.dispatch({
               type: "message.dispatch",
@@ -6106,7 +6118,9 @@ describe("orchestration v2 provider switching", () => {
             yield* worker.drain();
             const after = yield* waitForIdle(threadId);
             const expected =
-              kind === "immediate-different" ? CODEX_MODEL_SELECTION : CLAUDE_MODEL_SELECTION;
+              kind === "immediate-different" || kind === "immediate-replaces-pick"
+                ? CODEX_MODEL_SELECTION
+                : CLAUDE_MODEL_SELECTION;
             assert.deepEqual(
               after.runs.map((run) => run.modelSelection),
               [expected],
@@ -6116,6 +6130,26 @@ describe("orchestration v2 provider switching", () => {
               [expected],
             );
             assert.isFalse(after.runs.some((run) => run.status === "failed"));
+            if (kind === "immediate-replaces-pick") {
+              yield* armCooldown;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("command:immediate-cooldown:follow-up"),
+                threadId,
+                messageId: MessageId.make("message:immediate-cooldown:follow-up"),
+                text: "Continue on the available account.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* worker.drain();
+              yield* waitForIdle(threadId);
+              assert.deepEqual(
+                (yield* Ref.get(capturedTurns)).map((turn) => turn.modelSelection),
+                [CODEX_MODEL_SELECTION, CLAUDE_MODEL_SELECTION],
+              );
+            }
             return;
           }
           for (const position of ["first", "queued"] as const) {
