@@ -521,7 +521,7 @@ export interface CodexShadowHomeConflict {
   /** Materializing moves it aside because Codex opens its databases in the shared home. */
   readonly autoSettle: boolean;
   /** Set when a permission, not the entry itself, keeps setup from linking it. */
-  readonly reason?: "unreadable" | "readOnlyShadow";
+  readonly reason?: "unreadable" | "readOnlyShadow" | "notRemovable";
 }
 
 // Real paths see through symlinked parents, and on Windows the native call returns the stored case.
@@ -544,6 +544,57 @@ const isWritable = (fileSystem: FileSystem.FileSystem, directory: string) =>
     Effect.as(true),
     Effect.orElseSucceed(() => false),
   );
+
+const canChangeDirectoryEntries = (fileSystem: FileSystem.FileSystem, directory: string) =>
+  // Stat the dot entry without normalizing it away to check traversal of the directory itself.
+  fileSystem.stat(`${directory}/.`).pipe(
+    Effect.flatMap(() => isWritable(fileSystem, directory)),
+    Effect.orElseSucceed(() => false),
+  );
+
+const canCreateShadow = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  directory: string,
+): Effect.fn.Return<boolean> {
+  const info = yield* fileSystem.stat(directory).pipe(Effect.result);
+  if (info._tag === "Success") return yield* canChangeDirectoryEntries(fileSystem, directory);
+  if (info.failure.reason._tag !== "NotFound") return false;
+  if (
+    yield* fileSystem.readLink(directory).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    )
+  ) {
+    return false;
+  }
+  const parent = path.dirname(directory);
+  return parent !== directory && (yield* canCreateShadow(fileSystem, path, parent));
+});
+
+const canRemoveRuntimeEntry = Effect.fnUntraced(function* (
+  context: Parameters<typeof readLinkState>[0],
+  path: Path.Path,
+): Effect.fn.Return<boolean, CodexShadowHomeError> {
+  const { fileSystem, linkPath } = context;
+  const state = yield* readLinkState(context);
+  if (state._tag !== "NotSymlink") return true;
+  const info = yield* fileSystem.stat(linkPath).pipe(Effect.option);
+  if (Option.isNone(info)) return false;
+  if (info.value.type !== "Directory") return true;
+  const names = yield* fileSystem.readDirectory(linkPath).pipe(Effect.option);
+  if (Option.isNone(names)) return false;
+  if (names.value.length === 0) return true;
+  if (!(yield* canChangeDirectoryEntries(fileSystem, linkPath))) return false;
+  for (const name of names.value) {
+    if (
+      !(yield* canRemoveRuntimeEntry({ ...context, linkPath: path.join(linkPath, name) }, path))
+    ) {
+      return false;
+    }
+  }
+  return true;
+});
 
 // Renaming out of the shadow into a sibling backup needs both directories writable and on one filesystem.
 const backupParentAccepts = Effect.fnUntraced(function* (
@@ -660,12 +711,46 @@ export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(functi
     path.isAbsolute(options.sqliteHome) &&
     (yield* sameDirectory(fileSystem, path, options.sqliteHome, layout.sharedHomePath)) &&
     (yield* backupParentAccepts(fileSystem, path, effectiveHomePath));
-  // Setup creates a missing shadow; only an existing one can refuse new links.
-  const shadowReadOnly =
-    options.checkAccess === true &&
-    (yield* fileSystem.exists(effectiveHomePath).pipe(Effect.orElseSucceed(() => false))) &&
-    !(yield* isWritable(fileSystem, effectiveHomePath));
   const conflicts: Array<CodexShadowHomeConflict> = [];
+  let shadowReadOnly =
+    options.checkAccess === true &&
+    !(yield* canChangeDirectoryEntries(fileSystem, effectiveHomePath));
+  if (options.checkAccess === true) {
+    const listing = yield* fileSystem.readDirectory(effectiveHomePath).pipe(Effect.result);
+    if (listing._tag === "Failure") {
+      const missing = listing.failure.reason._tag === "NotFound";
+      const creatable = missing && (yield* canCreateShadow(fileSystem, path, effectiveHomePath));
+      if (creatable) {
+        shadowReadOnly = false;
+      } else {
+        return [
+          {
+            entryName: path.basename(effectiveHomePath),
+            path: effectiveHomePath,
+            sqliteFiles: undefined,
+            autoSettle: false,
+            reason: missing ? "readOnlyShadow" : "unreadable",
+          },
+        ];
+      }
+    }
+    if (listing._tag === "Success" && shadowReadOnly) {
+      for (const entryName of PRIVATE_ENTRY_NAMES) {
+        if (entryName === "auth.json") continue;
+        const linkPath = path.join(effectiveHomePath, entryName);
+        const state = yield* readLinkState({ ...context, entryName, linkPath });
+        if (state._tag === "Symlink") {
+          conflicts.push({
+            entryName,
+            path: linkPath,
+            sqliteFiles: undefined,
+            autoSettle: false,
+            reason: "readOnlyShadow",
+          });
+        }
+      }
+    }
+  }
   // ensureShadowAuthIsPrivate refuses this one; nothing moves it aside.
   const authPath = path.join(effectiveHomePath, "auth.json");
   const authState = yield* readLinkState({
@@ -741,6 +826,22 @@ export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(functi
           );
         }
       }
+    }
+    if (
+      options.checkAccess === true &&
+      relinks &&
+      state._tag === "NotSymlink" &&
+      REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(entryName) &&
+      !(yield* canRemoveRuntimeEntry({ ...context, entryName, linkPath: entryPath }, path))
+    ) {
+      conflicts.push({
+        entryName,
+        path: entryPath,
+        sqliteFiles: undefined,
+        autoSettle: false,
+        reason: "notRemovable",
+      });
+      continue;
     }
     if (relinks && shadowReadOnly) {
       conflicts.push({

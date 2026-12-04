@@ -501,6 +501,93 @@ it.layer(NodeServices.layer)("inspectConfiguredCodexShadowHomes", (it) => {
         }),
     );
 
+    it.effect.skipIf(!permissionsApply)(
+      "checks the nearest existing parent of a missing shadow",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, sharedHome } = yield* prepareLinkedShadow();
+          const parent = path.join(stateDir, "shadow-parent");
+          const shadowHomePath = path.join(parent, "missing", "shadow");
+          yield* fs.makeDirectory(parent);
+          yield* fs.writeFileString(
+            path.join(stateDir, "settings.json"),
+            JSON.stringify({
+              providerInstances: {
+                codex_work: { driver: "codex", config: { homePath: sharedHome, shadowHomePath } },
+              },
+            }),
+          );
+          const inspect = inspectConfiguredCodexShadowHomes(stateDir);
+          expect(yield* inspect).toMatchObject({ status: "ready" });
+          expect(yield* withMode(parent, 0o555, inspect)).toMatchObject({ status: "not-ready" });
+          expect(yield* fs.exists(shadowHomePath)).toBe(false);
+        }),
+    );
+
+    it.effect.skipIf(!permissionsApply)(
+      "checks unlink permissions for private symlinks while keeping ordinary private files",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, sharedHome, shadowHome } = yield* prepareLinkedShadow();
+          const target = path.join(sharedHome, "auth.lock");
+          const link = path.join(shadowHome, "auth.lock");
+          const privateFile = path.join(shadowHome, "models_cache.json");
+          yield* fs.writeFileString(target, "");
+          yield* fs.writeFileString(privateFile, "private");
+          const inspect = withMode(shadowHome, 0o555, inspectConfiguredCodexShadowHomes(stateDir));
+          expect(yield* inspect).toMatchObject({ status: "ready" });
+          yield* fs.symlink(target, link);
+          const report = yield* inspect;
+          expect(report.status).toBe("not-ready");
+          expect(report.instances[0]?.conflicts).toEqual([
+            { entryName: "auth.lock", path: link, autoSettle: false },
+          ]);
+          expect(yield* fs.readLink(link)).toBe(target);
+          expect(yield* fs.readFileString(privateFile)).toBe("private");
+        }),
+    );
+
+    it.effect.skipIf(!permissionsApply)("checks that setup can enumerate the shadow", () =>
+      Effect.gen(function* () {
+        const { stateDir, shadowHome } = yield* prepareLinkedShadow();
+        const report = yield* withMode(
+          shadowHome,
+          0o300,
+          inspectConfiguredCodexShadowHomes(stateDir),
+        );
+        expect(report.status).toBe("not-ready");
+        expect(report.instances[0]?.detail).toContain(shadowHome);
+      }),
+    );
+
+    it.effect.skipIf(!permissionsApply)(
+      "checks removal permissions throughout a replaceable local runtime directory",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, shadowHome } = yield* prepareLinkedShadow();
+          const entry = path.join(shadowHome, "mcp-oauth-locks");
+          const nested = path.join(entry, "nested");
+          const lock = path.join(nested, "example.lock");
+          yield* fs.remove(entry);
+          yield* fs.makeDirectory(nested, { recursive: true });
+          yield* fs.writeFileString(lock, "preserve");
+          const inspect = inspectConfiguredCodexShadowHomes(stateDir);
+          expect(yield* inspect).toMatchObject({ status: "ready" });
+          const report = yield* withMode(nested, 0o555, inspect);
+          expect(report.status).toBe("not-ready");
+          expect(report.instances[0]?.conflicts).toEqual([
+            { entryName: "mcp-oauth-locks", path: entry, autoSettle: false },
+          ]);
+          expect(yield* fs.readFileString(lock)).toBe("preserve");
+        }),
+    );
+
     it.effect("is ready when there is no settings file", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

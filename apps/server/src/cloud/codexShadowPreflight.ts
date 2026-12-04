@@ -158,12 +158,14 @@ export const inspectConfiguredCodexShadowHomes = Effect.fn("inspectConfiguredCod
         ...new Set(
           inspected.success.flatMap((conflict) =>
             conflict.reason === "unreadable"
-              ? [`Setup cannot list '${conflict.path}' to replace it with a shared link.`]
-              : conflict.reason === "readOnlyShadow"
-                ? [
-                    "The shadow home is not writable, so setup cannot add or replace its shared links.",
-                  ]
-                : [],
+              ? [`Setup cannot list '${conflict.path}'.`]
+              : conflict.reason === "notRemovable"
+                ? [`Setup cannot remove '${conflict.path}' to replace it with a shared link.`]
+                : conflict.reason === "readOnlyShadow"
+                  ? [
+                      "The shadow home is not writable, so setup cannot add or replace its shared links.",
+                    ]
+                  : [],
           ),
         ),
       ].join(" ");
