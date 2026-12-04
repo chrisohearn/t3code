@@ -1,3 +1,4 @@
+import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as GitWorkflow from "../../../git/GitWorkflowService.ts";
 import * as McpClientThreads from "../../../persistence/McpClientThreads.ts";
 import * as ThreadLaunchMcp from "../../ThreadLaunchMcpService.ts";
@@ -58,14 +59,18 @@ import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 it.effect.each([
-  { runtimeModeCeiling: "full-access", sourceControlWrite: true },
-  { runtimeModeCeiling: "full-access", sourceControlWrite: false },
-  { runtimeModeCeiling: "approval-required", sourceControlWrite: false },
+  { runtimeModeCeiling: "full-access", sourceControlWrite: true, branch: null },
+  { runtimeModeCeiling: "full-access", sourceControlWrite: false, branch: null },
+  { runtimeModeCeiling: "approval-required", sourceControlWrite: false, branch: null },
+  { runtimeModeCeiling: "full-access", sourceControlWrite: true, branch: "fix/c++" },
+  { runtimeModeCeiling: "full-access", sourceControlWrite: true, branch: "功能/修复" },
 ] as const)(
-  "repository fetch checks both runtime and source-control authorization ($runtimeModeCeiling / $sourceControlWrite)",
-  ({ runtimeModeCeiling, sourceControlWrite }) =>
+  "repository fetch uses Git-validated bases and requires source-control authorization ($runtimeModeCeiling / $sourceControlWrite / $branch)",
+  ({ runtimeModeCeiling, sourceControlWrite, branch }) =>
     Effect.gen(function* () {
       const commitSha = "acf12".repeat(8);
+      const baseRef = branch ?? commitSha;
+      const remoteName = branch === null ? "origin" : "upstream";
       const workspaceRoot = "/registered-repo";
       const { projectId, dependencies: base } = clientLaunchHarness({
         runtimeModeCeiling,
@@ -76,13 +81,29 @@ it.effect.each([
       let fetched = 0;
       const dependencies = Layer.mergeAll(
         base,
-        Layer.mock(GitWorkflow.GitWorkflowService)({}),
+        Layer.mock(GitWorkflow.GitWorkflowService)({
+          resolveWorktreeBaseRemote: () => Effect.succeed(null),
+          fetchWorktreeBaseCommit: (input) =>
+            Effect.sync(() => {
+              expect(input).toEqual({
+                cwd: workspaceRoot,
+                refName: branch,
+                remote: { remoteName, branchName: branch },
+              });
+              fetched++;
+              return { commitSha, remoteRefName: `${remoteName}/${branch}` };
+            }),
+        }),
         Layer.mock(GitVcsDriver.GitVcsDriver)({
-          resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+          resolvePrimaryRemoteName: () => Effect.succeed(remoteName),
           execute: ({ cwd, args }) =>
             Effect.sync(() => {
               expect(cwd).toBe(workspaceRoot);
-              expect(args).toEqual(["remote", "get-url", "--", "origin"]);
+              if (args[0] === "check-ref-format") {
+                expect(args).toEqual(["check-ref-format", `refs/heads/${branch}`]);
+              } else {
+                expect(args).toEqual(["remote", "get-url", "--", remoteName]);
+              }
               return {
                 stdout: "git@github.com:Team/Target.git\n",
                 stderr: "",
@@ -93,7 +114,7 @@ it.effect.each([
             }),
           resolveCommit: (input) =>
             Effect.sync(() => {
-              expect(input).toEqual({ cwd: workspaceRoot, revision: commitSha });
+              expect(input).toEqual({ cwd: workspaceRoot, revision: baseRef });
               return { commitSha };
             }),
           fetchRefCommit: (input) =>
@@ -107,6 +128,7 @@ it.effect.each([
       const toolkit = yield* ProjectToolkit.pipe(
         Effect.provide(
           McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(RepositoryEvidence.layer),
             Layer.provide(dependencies),
           ),
         ),
@@ -115,17 +137,27 @@ it.effect.each([
         environmentId: "environment",
         projectId,
         repository: { host: "github.com", owner: "team", name: "target" },
-        baseRef: commitSha,
+        baseRef,
         commitSha,
       };
-      const params = { projectId, baseRef: commitSha };
+      const params = { projectId, baseRef };
       const inspected = yield* toolkit
         .handle("t3_project_repository_read", params)
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(RepositoryEvidence.layer),
+          Effect.provide(dependencies),
+        );
       expect(inspected.at(-1)?.result).toEqual(evidence);
       const refreshed = yield* toolkit
         .handle("t3_project_repository_fetch", params)
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(RepositoryEvidence.layer),
+          Effect.provide(dependencies),
+        );
       if (sourceControlWrite) {
         expect(refreshed.at(-1)?.result).toEqual(evidence);
         expect(fetched).toBe(1);
@@ -171,6 +203,7 @@ const clientLaunchHarness = (input: {
   };
   const provenance: Array<{ threadId: ThreadId; sessionId: string; clientLabel: string }> = [];
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(RepositoryEvidence.ProjectRepositoryEvidence)({}),
     ThreadLaunchMcp.layer,
     Layer.mock(McpClientThreads.McpClientThreads)({
       record: (row) =>

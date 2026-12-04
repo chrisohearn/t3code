@@ -1,6 +1,4 @@
-import { parseGitRemoteRepository } from "@t3tools/shared/git";
-import * as GitWorkflow from "../../../git/GitWorkflowService.ts";
-import * as Git from "../../../vcs/GitVcsDriver.ts";
+import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as ThreadLaunchMcp from "../../ThreadLaunchMcpService.ts";
 import {
   OrchestratorMcpFailure,
@@ -64,78 +62,27 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings.pipe(
   Effect.orElseSucceed(() => (project: ProjectRecord) => project),
 );
 
-const repositoryError = (message: string) =>
-  new OrchestratorMcpFailure({ code: "invalid_request", message });
-
 const projectRepository = Effect.fn("ProjectToolkit.projectRepository")(function* (
   input: { readonly projectId: ProjectId; readonly baseRef?: string | undefined },
   fetch = false,
 ) {
   const { scope } = yield* readCaller();
-  const projects = yield* Project.ProjectService;
-  const project = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
-  if (Option.isNone(project)) return yield* repositoryError("The project was not found.");
-  const cwd = project.value.workspaceRoot;
-  const git = yield* Git.GitVcsDriver;
-  const workflow = yield* GitWorkflow.GitWorkflowService;
-  const baseRef = input.baseRef ?? "HEAD";
-  if (baseRef.startsWith("-") || !/^[a-zA-Z0-9_./-]+$/.test(baseRef) || baseRef.includes(".."))
-    return yield* repositoryError("Expected a Git branch or full commit ID.");
-  const isCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(baseRef);
-  const branchRef = baseRef.replace(/^refs\/heads\//, "");
-  const target =
-    isCommit || baseRef === "HEAD"
-      ? null
-      : yield* workflow
-          .resolveWorktreeBaseRemote({ cwd, refName: branchRef })
-          .pipe(Effect.mapError(unavailable));
-  const remoteName =
-    target?.remoteName ??
-    (yield* git.resolvePrimaryRemoteName(cwd).pipe(Effect.mapError(unavailable)));
-  const { stdout } = yield* git
-    .execute({
-      operation: "ProjectToolkit.projectRepository.remote",
-      cwd,
-      args: ["remote", "get-url", "--", remoteName],
-    })
-    .pipe(Effect.mapError(unavailable));
-  const parsed = parseGitRemoteRepository(stdout.trim());
-  if (parsed === null)
-    return yield* repositoryError("The selected remote has no canonical repository.");
-  const segments = parsed.path.split("/");
-  const name = segments.pop()!;
-  const repository = { host: parsed.host, owner: segments.join("/"), name };
-
-  let commitSha: string | null;
-  if (fetch) {
-    if (scope.client !== undefined && scope.client.sourceControlWrite !== true)
-      return yield* new OrchestratorMcpFailure({
-        code: "capability_denied",
-        message: "Fetching requires source-control:write.",
-      });
-    const resolved = isCommit
-      ? yield* git.fetchRefCommit({ cwd, ref: baseRef }).pipe(Effect.mapError(unavailable))
-      : target === null
-        ? null
-        : yield* workflow
-            .fetchWorktreeBaseCommit({ cwd, refName: branchRef, remote: target })
-            .pipe(Effect.mapError(unavailable));
-    if (resolved === null || (isCommit && resolved.commitSha !== baseRef.toLowerCase()))
-      return yield* repositoryError("The selected remote did not provide the requested base.");
-    commitSha = resolved.commitSha;
-  } else {
-    commitSha = yield* git.resolveCommit({ cwd, revision: baseRef }).pipe(
-      Effect.map((result) => result.commitSha),
-      Effect.orElseSucceed(() => null),
+  if (fetch && scope.client !== undefined && scope.client.sourceControlWrite !== true)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Fetching requires source-control:write.",
+    });
+  const repositories = yield* RepositoryEvidence.ProjectRepositoryEvidence;
+  const evidence = yield* repositories
+    .read({ ...input, fetch })
+    .pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidProjectRepository"
+          ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.detail })
+          : unavailable(),
+      ),
     );
-  }
-  return {
-    environmentId: scope.environmentId,
-    projectId: input.projectId,
-    repository,
-    baseRef,
-    commitSha,
-  };
+  return { ...evidence, environmentId: scope.environmentId };
 });
 
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {

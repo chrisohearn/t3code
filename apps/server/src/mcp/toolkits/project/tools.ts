@@ -46,7 +46,7 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
-import * as GitWorkflow from "../../../git/GitWorkflowService.ts";
+import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { McpAttachmentInput } from "../attachment/input.ts";
@@ -94,7 +94,7 @@ const repositoryParameters = {
 };
 const repositoryTool = {
   ...shared,
-  dependencies: [...shared.dependencies, GitVcsDriver.GitVcsDriver, GitWorkflow.GitWorkflowService],
+  dependencies: [...shared.dependencies, RepositoryEvidence.ProjectRepositoryEvidence],
   success: Schema.Struct({
     environmentId: EnvironmentId,
     projectId: ProjectId,
