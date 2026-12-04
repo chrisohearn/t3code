@@ -2240,6 +2240,7 @@ export const layerWsRpc = (
               threadManagement
                 .getThreadSnapshotWindow(input.threadId, {
                   rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                  savedDialogItemId: input.savedDialogItemId,
                 })
                 .pipe(
                   Effect.map(

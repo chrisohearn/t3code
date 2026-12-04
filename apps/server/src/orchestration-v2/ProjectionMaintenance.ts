@@ -164,6 +164,29 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               -- Codex usage history reads the selection a run attempt started with.
               WHEN event.event_type = 'run.updated'
                 AND json_extract(event.payload_json, '$.status') = 'running' THEN 0
+              -- Exact saved-dialog reads need the accepted response and any later Steer delivery.
+              WHEN event.aggregate_kind = 'thread' AND EXISTS (
+                SELECT 1 FROM orchestration_command_receipts AS receipt
+                WHERE receipt.command_id = event.command_id AND receipt.status = 'accepted'
+                  AND (
+                    (receipt.command_type = 'runtime-request.respond' AND (
+                      (event.event_type = 'turn-item.updated'
+                        AND json_extract(event.payload_json, '$.type') = 'user_input_request'
+                        AND json_extract(event.payload_json, '$.status') = 'completed')
+                      OR (event.event_type = 'message.updated'
+                        AND instr(json_extract(event.payload_json, '$.id'), 'async-answer:') = 1
+                        AND json_extract(event.payload_json, '$.creationSource') = 'server')
+                    ))
+                    OR (receipt.command_type = 'queued-message.promote-to-steer' AND (
+                      (event.event_type = 'message.updated'
+                        AND instr(json_extract(event.payload_json, '$.id'), 'async-answer:') = 1
+                        AND json_extract(event.payload_json, '$.creationSource') = 'server')
+                      OR (event.event_type = 'run.updated'
+                        AND instr(json_extract(event.payload_json, '$.userMessageId'), 'async-answer:') = 1
+                        AND json_extract(event.payload_json, '$.status') = 'cancelled')
+                    ))
+                  )
+              ) THEN 0
               -- The newest row keeps each stream's high water, stream_version, and snapshot sequence.
               WHEN event.sequence = (
                 SELECT MAX(newer.sequence) FROM orchestration_events AS newer
