@@ -514,6 +514,44 @@ it.effect.each([
     incompleteOutput: true,
     heldWarning: false,
   },
+  {
+    name: "rejects a complete checkpoint for another occurrence",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossOccurrence: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a complete checkpoint naming another thread",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossThread: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a bare run after opting in",
+    run: "completed",
+    status: "failed",
+    error: "The scheduled run lost its required output schema.",
+    needsOutput: true,
+    bareRun: true,
+    heldWarning: false,
+  },
+  {
+    name: "continues two progressing checkpoints and then completes",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    progresses: true,
+    heldWarning: false,
+  },
   // The Jarvis inbox heartbeat failed this way on its first launch and still read as succeeded.
   {
     name: "fails workspace preparation on its first launch",
@@ -574,7 +612,11 @@ it.effect.each([
     const requiredOutputSchema = "needsOutput" in outcome ? { type: "object" } : undefined;
     const run = {
       id: "run:2",
+      threadId,
       status: outcome.run,
+      ...(requiredOutputSchema === undefined || "bareRun" in outcome
+        ? {}
+        : { outputSchema: requiredOutputSchema }),
       rootNodeId: "node:root",
       completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
     };
@@ -585,11 +627,17 @@ it.effect.each([
             assert.deepEqual(input.outputSchema, requiredOutputSchema);
             if (input.messageId.startsWith("scheduled-output-continuation:")) {
               const originalMessageId = yield* Ref.get(sent);
-              assert.equal(input.messageId, `scheduled-output-continuation:${originalMessageId}`);
+              const step = yield* Ref.get(continuations);
+              const revision =
+                "progresses" in outcome ? step + 1 : "incompleteOutput" in outcome ? 1 : 0;
+              assert.equal(
+                input.messageId,
+                `scheduled-output-continuation:${originalMessageId}:${revision}`,
+              );
               assert.isTrue(input.respectSnooze);
               assert.equal(input.mode, "queue");
               yield* Ref.update(continuations, (count) => count + 1);
-              return { run: { id: "run:continuation" } } as never;
+              return { run: { id: `run:continuation:${step + 1}` } } as never;
             }
             yield* Ref.set(sent, input.messageId);
             return {} as never;
@@ -655,16 +703,22 @@ it.effect.each([
                 status: joins && input.runId === "run:3" ? "completed" : run.status,
                 completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
                 userMessageId: "",
-                ...(requiredOutputSchema === undefined
-                  ? {}
-                  : { outputSchema: requiredOutputSchema }),
                 ...("submitsOutput" in outcome ||
                 "incompleteOutput" in outcome ||
-                ("continuationSubmits" in outcome && input.runId === "run:continuation")
+                "progresses" in outcome ||
+                ("continuationSubmits" in outcome && input.runId === "run:continuation:1")
                   ? {
                       output: {
                         value: {
-                          completion: "incompleteOutput" in outcome ? "incomplete" : "complete",
+                          run_id: "crossOccurrence" in outcome ? "run:other" : "run:2",
+                          thread_id: "crossThread" in outcome ? "thread:other" : threadId,
+                          completion:
+                            "incompleteOutput" in outcome ||
+                            ("progresses" in outcome && input.runId !== "run:continuation:2")
+                              ? "incomplete"
+                              : "complete",
+                          checkpoint_revision:
+                            input.runId === "run:continuation:1" && "progresses" in outcome ? 2 : 1,
                         },
                         submittedAt: "2026-01-01T00:00:00.000Z",
                       },
@@ -731,7 +785,11 @@ it.effect.each([
       assert.equal(recorded?.runCount, 1);
       assert.equal(
         yield* Ref.get(continuations),
-        "needsOutput" in outcome && !("submitsOutput" in outcome) ? 1 : 0,
+        "progresses" in outcome
+          ? 2
+          : "needsOutput" in outcome && !("submitsOutput" in outcome) && !("bareRun" in outcome)
+            ? 1
+            : 0,
       );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -934,6 +992,7 @@ it.effect("a run still going when the next one starts cannot overwrite the newer
 it.effect.each([
   { status: "completed", result: "succeeded", error: null },
   { status: "cancelled", result: "failed", error: "The run was cancelled." },
+  { status: "completed", result: "succeeded", error: null, progresses: true },
 ] as const)("restart follows a $status checkpoint continuation without resending it", (scenario) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -943,16 +1002,51 @@ it.effect.each([
     const startedAt = "2026-11-12T17:44:47.869Z";
     const schema = { type: "object" };
     const messageId = `scheduled-task-message:${id}:${Date.parse(startedAt)}:scheduled`;
-    const continuationId = `scheduled-output-continuation:${messageId}`;
+    const progresses = "progresses" in scenario;
+    const continuationId = `scheduled-output-continuation:${messageId}:${progresses ? 2 : 0}`;
+    const incomplete = (revision: number) => ({
+      value: {
+        completion: "incomplete",
+        run_id: "run:original",
+        thread_id: threadId,
+        checkpoint_revision: revision,
+      },
+      submittedAt: startedAt,
+    });
     const runs = [
-      { id: "run:original", status: "completed", userMessageId: messageId, outputSchema: schema },
+      {
+        id: "run:original",
+        threadId,
+        status: "completed",
+        userMessageId: messageId,
+        outputSchema: schema,
+        ...(progresses ? { output: incomplete(1) } : {}),
+      },
+      ...(progresses
+        ? [
+            {
+              id: "run:progress",
+              threadId,
+              status: "completed",
+              userMessageId: `scheduled-output-continuation:${messageId}:1`,
+              outputSchema: schema,
+              output: incomplete(2),
+            },
+          ]
+        : []),
       {
         id: "run:continuation",
+        threadId,
         status: scenario.status,
         userMessageId: continuationId,
         outputSchema: schema,
         ...(scenario.status === "completed"
-          ? { output: { value: { completion: "complete" }, submittedAt: startedAt } }
+          ? {
+              output: {
+                value: { completion: "complete", run_id: "run:original", thread_id: threadId },
+                submittedAt: startedAt,
+              },
+            }
           : {}),
       },
     ];

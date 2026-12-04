@@ -3,7 +3,8 @@ import {
   CommandId,
   MessageId,
   type OrchestrationV2ConversationMessage,
-  type RunId,
+  type OrchestrationV2Run,
+  RunId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
   ScheduledTask,
@@ -350,12 +351,19 @@ function iso(value: DateTime.DateTime): string {
   return DateTime.formatIso(DateTime.toUtc(value));
 }
 
-const isCompletedCheckpoint = Schema.is(Schema.Struct({ completion: Schema.Literal("complete") }));
-const isIncompleteCheckpoint = Schema.is(
-  Schema.Struct({ completion: Schema.Literal("incomplete") }),
+const decodeCheckpoint = Schema.decodeUnknownOption(
+  Schema.Struct({
+    completion: Schema.Literals(["complete", "incomplete", "waiting", "failed", "cancelled"]),
+    run_id: RunId,
+    thread_id: Schema.optional(ThreadId),
+    checkpoint_revision: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  }),
 );
+const MAX_CHECKPOINT_CONTINUATIONS = 8;
 const REQUIRED_OUTPUT_MISSING = "The run ended without its required output.";
 const REQUIRED_OUTPUT_INCOMPLETE = "The run submitted an incomplete checkpoint.";
+const REQUIRED_OUTPUT_IDENTITY = "The checkpoint does not belong to the original scheduled run.";
+const REQUIRED_OUTPUT_SCHEMA = "The scheduled run lost its required output schema.";
 const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
 const HELD_OCCURRENCE_ERROR =
   "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
@@ -1051,6 +1059,8 @@ export const layer = Layer.effect(
         startedAtIso: string,
         thread: { readonly threadId: ThreadId; readonly projectId: ProjectId },
         messageId: MessageId,
+        originalRunId: RunId,
+        checkpointRevision: number,
         outputSchema: Readonly<Record<string, Schema.Json>>,
       ) {
         const task = yield* findTask(taskId);
@@ -1069,7 +1079,9 @@ export const layer = Layer.effect(
           shell.settledAt != null
         )
           return undefined;
-        const continuationId = MessageId.make(`scheduled-output-continuation:${messageId}`);
+        const continuationId = MessageId.make(
+          `scheduled-output-continuation:${messageId}:${checkpointRevision}`,
+        );
         const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
         const existing = runs.find((run) => run.userMessageId === continuationId);
         if (existing !== undefined) return existing.id;
@@ -1080,7 +1092,7 @@ export const layer = Layer.effect(
           ...thread,
           commandId: CommandId.make(continuationId),
           messageId: continuationId,
-          text: "Continue this scheduled occurrence from its saved checkpoint. Verify what already happened before repeating any effect, then submit the required structured result.",
+          text: `Continue the scheduled occurrence for original run ${originalRunId} in this thread. Verify what already happened before repeating any effect. Submit its structured result with the original run_id. For incomplete work, submit checkpoint_revision only for documented forward progress beyond ${checkpointRevision}.`,
           attachments: [],
           createdBy: task.createdBy,
           creationSource: task.creationSource,
@@ -1089,6 +1101,83 @@ export const layer = Layer.effect(
           outputSchema,
         });
         return sent.run.id;
+      },
+    );
+
+    const resolveRequiredCheckpoint = Effect.fn("ScheduledTaskService.resolveRequiredCheckpoint")(
+      function* (input: {
+        readonly taskId: ScheduledTaskId;
+        readonly startedAtIso: string;
+        readonly thread: { readonly threadId: ThreadId; readonly projectId: ProjectId };
+        readonly messageId: MessageId;
+        readonly original: OrchestrationV2Run;
+        readonly first: OrchestrationV2Run;
+        readonly outputSchema: Readonly<Record<string, Schema.Json>>;
+      }) {
+        let run = input.first;
+        let checkpointRevision = 0;
+        for (let attempt = 0; attempt <= MAX_CHECKPOINT_CONTINUATIONS; attempt++) {
+          if (!ThreadManagementService.isTerminalRunStatus(run.status)) return null;
+          if (run.status !== "completed")
+            return { status: "failed", error: UNSUCCESSFUL_RUN_ERRORS[run.status] } as const;
+          if (
+            run.threadId !== input.thread.threadId ||
+            input.original.threadId !== input.thread.threadId
+          )
+            return { status: "failed", error: REQUIRED_OUTPUT_IDENTITY } as const;
+          if (!NodeUtil.isDeepStrictEqual(run.outputSchema, input.outputSchema))
+            return { status: "failed", error: REQUIRED_OUTPUT_SCHEMA } as const;
+
+          const output = run.output;
+          let error = REQUIRED_OUTPUT_MISSING;
+          if (output !== undefined) {
+            const parsed = decodeCheckpoint(output.value);
+            if (
+              Option.isNone(parsed) ||
+              parsed.value.run_id !== input.original.id ||
+              (parsed.value.thread_id !== undefined &&
+                parsed.value.thread_id !== input.thread.threadId)
+            )
+              return { status: "failed", error: REQUIRED_OUTPUT_IDENTITY } as const;
+            const checkpoint = parsed.value;
+            if (checkpoint.completion === "complete")
+              return {
+                status: "succeeded",
+                error: null,
+                ...(run.completedAt === null ? {} : { completedAt: iso(run.completedAt) }),
+              } as const;
+            error = REQUIRED_OUTPUT_INCOMPLETE;
+            if (
+              checkpoint.completion !== "incomplete" ||
+              (checkpoint.checkpoint_revision ?? 0) <= checkpointRevision
+            )
+              return { status: "failed", error } as const;
+            checkpointRevision = checkpoint.checkpoint_revision!;
+          } else if (attempt > 0) {
+            return { status: "failed", error } as const;
+          }
+          if (attempt === MAX_CHECKPOINT_CONTINUATIONS) return { status: "failed", error } as const;
+          const recovered = yield* continueMissingOutput(
+            input.taskId,
+            input.startedAtIso,
+            input.thread,
+            input.messageId,
+            input.original.id,
+            checkpointRevision,
+            input.outputSchema,
+          ).pipe(Effect.result);
+          if (recovered._tag === "Failure")
+            return { status: "failed", error: errorMessage(recovered.failure) } as const;
+          if (recovered.success === undefined) return { status: "failed", error } as const;
+          const result = yield* threadManagement.waitForThread({
+            ...input.thread,
+            runId: recovered.success,
+            timeoutMs: RUN_OUTCOME_WAIT_MS,
+          });
+          if (result.run === null) return null;
+          run = result.run;
+        }
+        return { status: "failed", error: REQUIRED_OUTPUT_INCOMPLETE } as const;
       },
     );
 
@@ -1104,7 +1193,13 @@ export const layer = Layer.effect(
         if (shell === null || shell.deletedAt != null) return THREAD_DELETED_OUTCOME;
         const thread = { projectId: shell.projectId, threadId };
         const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
-        let runId: RunId | null = runs.find((run) => run.userMessageId === messageId)?.id ?? null;
+        const original = runs.find((run) => run.userMessageId === messageId);
+        const task = yield* findTask(taskId);
+        const requiresOutput =
+          original?.outputSchema !== undefined || task?.requiredOutputSchema !== undefined;
+        if (requiresOutput && original?.outputSchema === undefined)
+          return { status: "failed", error: REQUIRED_OUTPUT_SCHEMA } as const;
+        let runId: RunId | null = original?.id ?? null;
         if (runId === null) {
           const { messages } = yield* threadManagement.getProjectThreadRecords(
             thread,
@@ -1128,37 +1223,18 @@ export const layer = Layer.effect(
           };
           const waited: ThreadManagementService.ThreadManagementWaitResult =
             yield* threadManagement.waitForThread(waitInput);
-          let run = waited.run;
+          const run = waited.run;
           if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return null;
-          const outputSchema = run.outputSchema;
-          if (
-            run.status === "completed" &&
-            outputSchema !== undefined &&
-            (run.output === undefined || isIncompleteCheckpoint(run.output.value))
-          ) {
-            const recovered = yield* continueMissingOutput(
+          if (original?.outputSchema !== undefined)
+            return yield* resolveRequiredCheckpoint({
               taskId,
               startedAtIso,
               thread,
               messageId,
-              outputSchema,
-            ).pipe(Effect.result);
-            if (recovered._tag === "Failure")
-              return { status: "failed", error: errorMessage(recovered.failure) } as const;
-            const continuation = recovered.success;
-            if (continuation !== undefined) {
-              run = (yield* threadManagement.waitForThread({ ...waitInput, runId: continuation }))
-                .run;
-              if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status))
-                return null;
-            }
-          }
-          if (run.status === "completed" && outputSchema !== undefined) {
-            if (run.output === undefined)
-              return { status: "failed", error: REQUIRED_OUTPUT_MISSING } as const;
-            if (!isCompletedCheckpoint(run.output.value))
-              return { status: "failed", error: REQUIRED_OUTPUT_INCOMPLETE } as const;
-          }
+              original,
+              first: run,
+              outputSchema: original.outputSchema,
+            });
           if (run.status === "completed")
             return {
               status: "succeeded",
