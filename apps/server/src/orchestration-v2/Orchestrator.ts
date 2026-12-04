@@ -1193,10 +1193,18 @@ function threadAtRunStart(
     /** Null for a turn starting now, which is newer than any scheduled change. */
     readonly ordinal: number | null;
     readonly model: "default" | "named" | "server";
+    readonly selectionChanged: boolean;
   },
 ): OrchestrationV2ThreadProjection["thread"] {
   const scheduled = projection.thread.scheduledModelSelection;
-  if (scheduled == null || starting.model === "server") return projection.thread;
+  if (scheduled == null) {
+    return starting.model === "named" &&
+      starting.selectionChanged &&
+      projection.thread.bypassProviderCooldown
+      ? { ...projection.thread, bypassProviderCooldown: false }
+      : projection.thread;
+  }
+  if (starting.model === "server") return projection.thread;
   const cleared = {
     ...projection.thread,
     scheduledModelSelection: null,
@@ -3063,6 +3071,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const threadAtStart = threadAtRunStart(projection, {
         runId: queuedRun.id,
         ordinal: queuedRun.ordinal,
+        selectionChanged,
         model: recoveryRun
           ? "server"
           : queuedRun.explicitModelSelection !== true
@@ -9324,6 +9333,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const threadAtStart = threadAtRunStart(projection, {
       runId: null,
       ordinal: null,
+      selectionChanged,
       model: recoveryRun
         ? "server"
         : command.modelSelection === undefined
