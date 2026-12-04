@@ -5113,7 +5113,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .filter(
             (message) =>
               message.role === "user" &&
-              (message.createdBy !== "user" ||
+              ((message.createdBy !== "user" && message.senderClient?.kind !== "outside-client") ||
                 message.scheduledTaskId !== undefined ||
                 message.notification !== undefined ||
                 message.delegatedCompletion !== undefined),

@@ -9518,171 +9518,197 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("settles past held automatic messages but preserves a held user queue", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const threadId = ThreadId.make("runtime-layer-settle-automatic-queued");
+  it.effect(
+    "settles past held automatic messages but preserves held outside-client task input",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("runtime-layer-settle-automatic-queued");
 
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        createdBy: "user",
-        creationSource: "web",
-        commandId: CommandId.make("settle-automatic-create"),
-        threadId,
-        projectId: ProjectId.make("settle-automatic-project"),
-        title: "Settle automatic queued",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: "/tmp/runtime-layer-settle-automatic",
-      });
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
-        commandId: CommandId.make("settle-automatic-active"),
-        threadId,
-        messageId: MessageId.make("settle-automatic-active"),
-        text: "Active",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "start_immediately" },
-      });
-      const queueMessage = (id: string, sender: "notification" | "agent" | "scheduled" | "user") =>
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          ...(
-            {
-              notification: {
-                createdBy: "agent",
-                creationSource: "provider",
-                notification: {
-                  source: { kind: "background_task" },
-                  outcome: "updated",
-                  summary: "Background activity updated",
-                },
-              },
-              agent: {
-                createdBy: "agent",
-                creationSource: "mcp",
-                senderThreadId: ThreadId.make("settle-automatic-sender"),
-              },
-              scheduled: {
-                createdBy: "user",
-                creationSource: "web",
-                scheduledTaskId: ScheduledTaskId.make("settle-automatic-schedule"),
-              },
-              user: { createdBy: "user", creationSource: "web" },
-            } as const
-          )[sender],
-          commandId: CommandId.make(id),
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("settle-automatic-create"),
           threadId,
-          messageId: MessageId.make(id),
-          text: id,
+          projectId: ProjectId.make("settle-automatic-project"),
+          title: "Settle automatic queued",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: "/tmp/runtime-layer-settle-automatic",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("settle-automatic-active"),
+          threadId,
+          messageId: MessageId.make("settle-automatic-active"),
+          text: "Active",
           attachments: [],
           modelSelection,
-          dispatchMode: { type: "queue_after_active" },
+          dispatchMode: { type: "start_immediately" },
         });
-      yield* queueMessage("settle-automatic-notification", "notification");
-      yield* queueMessage("settle-automatic-agent", "agent");
-      yield* queueMessage("settle-automatic-scheduled", "scheduled");
-
-      const holdQueueAfterRestart = (commandId: string) =>
-        Effect.gen(function* () {
-          const projection = yield* orchestrator.getThreadProjection(threadId);
-          const now = yield* DateTime.now;
-          yield* eventSink.commitCommand({
-            commandId: CommandId.make(commandId),
+        const queueMessage = (
+          id: string,
+          sender: "notification" | "agent" | "scheduled" | "outside",
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            ...(
+              {
+                notification: {
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  notification: {
+                    source: { kind: "background_task" },
+                    outcome: "updated",
+                    summary: "Background activity updated",
+                  },
+                },
+                agent: {
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  senderThreadId: ThreadId.make("settle-automatic-sender"),
+                },
+                scheduled: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  scheduledTaskId: ScheduledTaskId.make("settle-automatic-schedule"),
+                },
+                outside: {
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  senderClient: {
+                    kind: "outside-client",
+                    sessionId: "01234567",
+                    clientLabel: "Fixture client",
+                    access: "full-access",
+                  },
+                },
+              } as const
+            )[sender],
+            commandId: CommandId.make(id),
             threadId,
-            commandType: "provider-runtime.reconcile",
-            acceptedAt: now,
-            events: projection.runs
-              .filter((run) => run.status === "starting" || run.status === "queued")
-              .map((run) => ({
-                id: EventId.make(`${commandId}:${run.id}`),
-                type: "run.updated" as const,
-                threadId,
-                runId: run.id,
-                occurredAt: now,
-                payload:
-                  run.status === "queued"
-                    ? { ...run, queueHeld: true }
-                    : { ...run, status: "cancelled" as const, completedAt: now },
-              })),
-            effects: [],
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
           });
+        yield* queueMessage("settle-automatic-notification", "notification");
+        yield* queueMessage("settle-automatic-agent", "agent");
+        yield* queueMessage("settle-automatic-scheduled", "scheduled");
+
+        const holdQueueAfterRestart = (commandId: string) =>
+          Effect.gen(function* () {
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            const now = yield* DateTime.now;
+            yield* eventSink.commitCommand({
+              commandId: CommandId.make(commandId),
+              threadId,
+              commandType: "provider-runtime.reconcile",
+              acceptedAt: now,
+              events: projection.runs
+                .filter((run) => run.status === "starting" || run.status === "queued")
+                .map((run) => ({
+                  id: EventId.make(`${commandId}:${run.id}`),
+                  type: "run.updated" as const,
+                  threadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload:
+                    run.status === "queued"
+                      ? { ...run, queueHeld: true }
+                      : { ...run, status: "cancelled" as const, completedAt: now },
+                })),
+              effects: [],
+            });
+          });
+        yield* holdQueueAfterRestart("settle-automatic-restart");
+        const beforeSettle = yield* orchestrator.getThreadProjection(threadId);
+        const oldestRun = beforeSettle.runs.reduce((oldest, run) =>
+          run.ordinal < oldest.ordinal ? run : oldest,
+        );
+        const latestRun = beforeSettle.runs.reduce((latest, run) =>
+          run.ordinal > latest.ordinal ? run : latest,
+        );
+        const staleSettle = yield* orchestrator
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle-automatic-stale"),
+            threadId,
+            expectedLatestRunId: oldestRun.id,
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleSettle._tag, "OrchestratorDispatchError");
+        assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("settle-automatic-settle"),
+          threadId,
+          expectedLatestRunId: latestRun.id,
         });
-      yield* holdQueueAfterRestart("settle-automatic-restart");
-      const beforeSettle = yield* orchestrator.getThreadProjection(threadId);
-      const oldestRun = beforeSettle.runs.reduce((oldest, run) =>
-        run.ordinal < oldest.ordinal ? run : oldest,
-      );
-      const latestRun = beforeSettle.runs.reduce((latest, run) =>
-        run.ordinal > latest.ordinal ? run : latest,
-      );
-      const staleSettle = yield* orchestrator
-        .dispatch({
-          type: "thread.settle",
-          commandId: CommandId.make("settle-automatic-stale"),
-          threadId,
-          expectedLatestRunId: oldestRun.id,
-        })
-        .pipe(Effect.flip);
-      assert.equal(staleSettle._tag, "OrchestratorDispatchError");
-      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+        const settled = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNotNull(settled.thread.settledAt);
+        assert.isTrue(settled.runs.every((run) => run.status === "cancelled"));
 
-      yield* orchestrator.dispatch({
-        type: "thread.settle",
-        commandId: CommandId.make("settle-automatic-settle"),
-        threadId,
-        expectedLatestRunId: latestRun.id,
-      });
-      const settled = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNotNull(settled.thread.settledAt);
-      assert.isTrue(settled.runs.every((run) => run.status === "cancelled"));
-
-      yield* orchestrator.dispatch({
-        type: "thread.unsettle",
-        commandId: CommandId.make("settle-automatic-unsettle"),
-        threadId,
-        reason: "user",
-      });
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
-        commandId: CommandId.make("settle-automatic-active-2"),
-        threadId,
-        messageId: MessageId.make("settle-automatic-active-2"),
-        text: "Active again",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "start_immediately" },
-      });
-      yield* queueMessage("settle-automatic-user-queued", "user");
-      yield* queueMessage("settle-automatic-agent-queued-2", "agent");
-      yield* holdQueueAfterRestart("settle-automatic-restart-2");
-      const error = yield* orchestrator
-        .dispatch({
-          type: "thread.settle",
-          commandId: CommandId.make("settle-automatic-settle-2"),
+        yield* orchestrator.dispatch({
+          type: "thread.unsettle",
+          commandId: CommandId.make("settle-automatic-unsettle"),
           threadId,
-        })
-        .pipe(Effect.flip);
-      assert.equal(error._tag, "OrchestratorDispatchError");
-      assert.equal(
-        error.cause,
-        `Thread ${threadId} has a queued message. Send it or remove it from the queue before settling.`,
-      );
-      const blocked = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNull(blocked.thread.settledAt);
-      assert.deepEqual(
-        blocked.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
-        ["settle-automatic-user-queued", "settle-automatic-agent-queued-2"],
-      );
-    }),
+          reason: "user",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("settle-automatic-active-2"),
+          threadId,
+          messageId: MessageId.make("settle-automatic-active-2"),
+          text: "Active again",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* queueMessage("settle-automatic-outside-queued", "outside");
+        yield* queueMessage("settle-automatic-agent-queued-2", "agent");
+        yield* holdQueueAfterRestart("settle-automatic-restart-2");
+        const error = yield* orchestrator
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle-automatic-settle-2"),
+            threadId,
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "OrchestratorDispatchError");
+        assert.equal(
+          error.cause,
+          `Thread ${threadId} has a queued message. Send it or remove it from the queue before settling.`,
+        );
+        const blocked = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNull(blocked.thread.settledAt);
+        assert.deepEqual(
+          blocked.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+          ["settle-automatic-outside-queued", "settle-automatic-agent-queued-2"],
+        );
+        const resume = {
+          type: "queue.resume",
+          commandId: CommandId.make("settle-automatic-resume"),
+          threadId,
+        } as const;
+        const resumed = yield* orchestrator.dispatch(resume);
+        assert.equal((yield* orchestrator.dispatch(resume)).sequence, resumed.sequence);
+        const resumedOutside = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
+          (run) => run.userMessageId === "settle-automatic-outside-queued",
+        );
+        assert.lengthOf(resumedOutside, 1);
+        assert.equal(resumedOutside[0]?.status, "starting");
+      }),
   );
 
   it.effect("rejects archiving an idle parent until its delegated child completes", () =>
