@@ -88,8 +88,7 @@ it.effect("rejects client-supplied worktree creation receipts before dispatch", 
         originalRunId: runId,
       },
     }).pipe(
-      Effect.provide(layerFailingDispatch(captured)),
-      Effect.provide(layerIntakeTest),
+      Effect.provide(Layer.merge(layerFailingDispatch(captured), layerIntakeTest)),
       Effect.flip,
     );
     expect(error._tag).toBe("OrchestratorCommandRejectedError");

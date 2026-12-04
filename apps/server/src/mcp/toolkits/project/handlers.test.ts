@@ -146,8 +146,7 @@ it.effect.each([
         .pipe(
           Stream.unwrap,
           Stream.runCollect,
-          Effect.provide(RepositoryEvidence.layer),
-          Effect.provide(dependencies),
+          Effect.provide(RepositoryEvidence.layer.pipe(Layer.provideMerge(dependencies))),
         );
       expect(inspected.at(-1)?.result).toEqual(evidence);
       const refreshed = yield* toolkit
@@ -155,8 +154,7 @@ it.effect.each([
         .pipe(
           Stream.unwrap,
           Stream.runCollect,
-          Effect.provide(RepositoryEvidence.layer),
-          Effect.provide(dependencies),
+          Effect.provide(RepositoryEvidence.layer.pipe(Layer.provideMerge(dependencies))),
         );
       if (sourceControlWrite) {
         expect(refreshed.at(-1)?.result).toEqual(evidence);
