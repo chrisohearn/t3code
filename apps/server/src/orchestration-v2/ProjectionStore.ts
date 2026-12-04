@@ -8543,8 +8543,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND m.application_event_version = 2 AND m.aggregate_kind = 'thread'
             AND m.stream_id = ${threadId} AND m.event_type = 'message.updated'
             AND json_extract(m.payload_json, '$.id') = ${messageId}
-            AND json_extract(m.payload_json, '$.runId') = ${message.runId}
             AND json_extract(m.payload_json, '$.creationSource') = 'server'
+            AND json_extract(m.payload_json, '$.text') = ${message.text}
+            AND (
+              json_extract(m.payload_json, '$.runId') = ${message.runId}
+              OR EXISTS (
+                SELECT 1
+                FROM orchestration_events promoted
+                JOIN orchestration_command_receipts promotion ON promotion.command_id = promoted.command_id
+                JOIN orchestration_events queued ON queued.command_id = promoted.command_id
+                WHERE promoted.application_event_version = 2 AND promoted.aggregate_kind = 'thread'
+                  AND promoted.stream_id = ${threadId} AND promoted.event_type = 'message.updated'
+                  AND promoted.sequence > m.sequence
+                  AND promotion.command_type = 'queued-message.promote-to-steer'
+                  AND promotion.status = 'accepted'
+                  AND json_extract(promoted.payload_json, '$.id') = ${messageId}
+                  AND json_extract(promoted.payload_json, '$.runId') = ${message.runId}
+                  AND json_extract(promoted.payload_json, '$.creationSource') = 'server'
+                  AND json_extract(promoted.payload_json, '$.text') = ${message.text}
+                  AND queued.application_event_version = 2 AND queued.aggregate_kind = 'thread'
+                  AND queued.stream_id = ${threadId} AND queued.event_type = 'run.updated'
+                  AND json_extract(queued.payload_json, '$.id') = json_extract(m.payload_json, '$.runId')
+                  AND json_extract(queued.payload_json, '$.userMessageId') = ${messageId}
+                  AND json_extract(queued.payload_json, '$.status') = 'cancelled'
+              )
+            )
           LIMIT 1
         `;
       if (delivery.length === 0) return undefined;

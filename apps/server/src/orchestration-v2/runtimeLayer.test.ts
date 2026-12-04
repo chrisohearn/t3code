@@ -93,6 +93,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
+import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
@@ -3014,6 +3015,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       assert.deepEqual(exact?.request?.answers, answers);
       assert.equal(exact?.message.id, `async-answer:${requestId}`);
       assert.equal(exact?.message.runId, exact?.run.id);
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      yield* maintenance.pruneEventStore();
+      yield* TestClock.adjust("1 day");
+      assert.isAbove((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
+      assert.equal((yield* snapshot(itemId)).projection.savedDialogDelivery?.run.id, exact?.run.id);
       const delivering = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
         (run) => run.id === exact?.run.id,
       )!;
@@ -3036,6 +3042,41 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       assert.isUndefined(
         (yield* snapshot(TurnItemId.make("different-dialog"))).projection.savedDialogDelivery,
       );
+      const originalAnswer = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
+        (message) => message.id === exact?.message.id,
+      )!;
+      const promotedAt = yield* DateTime.now;
+      const moveAnswer = {
+        id: EventId.make("saved-async-answer-promoted"),
+        type: "message.updated" as const,
+        threadId,
+        runId: askingRun.id,
+        occurredAt: promotedAt,
+        payload: { ...originalAnswer, runId: askingRun.id, updatedAt: promotedAt },
+      };
+      yield* eventSink.write({
+        events: [{ ...moveAnswer, id: EventId.make("saved-async-answer-unattested-move") }],
+      });
+      assert.isUndefined((yield* snapshot(itemId)).projection.savedDialogDelivery);
+      yield* eventSink.commitCommand({
+        commandId: CommandId.make("saved-async-answer-promote"),
+        commandType: "queued-message.promote-to-steer",
+        threadId,
+        acceptedAt: promotedAt,
+        effects: [],
+        events: [
+          {
+            id: EventId.make("saved-async-answer-original-queue-cancelled"),
+            type: "run.updated",
+            threadId,
+            runId: delivering.id,
+            occurredAt: promotedAt,
+            payload: { ...delivering, status: "cancelled", completedAt: promotedAt },
+          },
+          moveAnswer,
+        ],
+      });
+      assert.equal((yield* snapshot(itemId)).projection.savedDialogDelivery?.run.id, askingRun.id);
       const saved = exact?.dialog;
       if (saved?.type !== "user_input_request") return yield* Effect.die("Expected saved question");
       const changedAt = DateTime.add(now, { seconds: 1 });
