@@ -10,6 +10,7 @@ import {
   EventId,
   GuestMessageId,
   MessageId,
+  ProjectId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -69,6 +70,32 @@ const layerFailingDispatch = (captured: OrchestrationV2ServerCommand[]) =>
     dispatch: layerFailingDispatchHandler(captured),
     getThreadRecords: noPendingRuntimeRequests,
   });
+
+it.effect("rejects client-supplied worktree creation receipts before dispatch", () =>
+  Effect.gen(function* () {
+    const captured: OrchestrationV2ServerCommand[] = [];
+    const runId = RunId.make("run:prepare");
+    const error = yield* dispatchCommand({
+      type: "prepared-run.release",
+      commandId: CommandId.make("command:forged-worktree"),
+      threadId: ThreadId.make("thread:prepare"),
+      runId,
+      worktreeCreation: {
+        projectId: ProjectId.make("project:prepare"),
+        path: "/claimed",
+        branch: "claimed",
+        commitSha: "a".repeat(40),
+        originalRunId: runId,
+      },
+    }).pipe(
+      Effect.provide(layerFailingDispatch(captured)),
+      Effect.provide(layerIntakeTest),
+      Effect.flip,
+    );
+    expect(error._tag).toBe("OrchestratorCommandRejectedError");
+    expect(captured).toEqual([]);
+  }),
+);
 
 const NOW = DateTime.makeUnsafe("2026-09-13T00:00:00.000Z");
 

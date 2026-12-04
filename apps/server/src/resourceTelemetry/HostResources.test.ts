@@ -51,7 +51,10 @@ const unlimitedCgroup = {
 };
 
 // Each path serves its values in order and repeats the last one.
-const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
+const mockedHost = (
+  files: Record<string, ReadonlyArray<string>>,
+  platform: "linux" | "win32" = "linux",
+) => {
   const reads = new Map<string, number>();
   return HostResources.layer.pipe(
     Layer.provide(
@@ -74,10 +77,10 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
             return Effect.succeed(values[Math.min(index, values.length - 1)]!);
           },
         }),
-        Layer.succeed(HostProcess.Platform, "linux"),
+        Layer.succeed(HostProcess.Platform, platform),
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
+          ChildProcessSpawner.make(() => Effect.die("Unexpected HostResources subprocess")),
         ),
       ),
     ),
@@ -92,6 +95,13 @@ const read = Effect.gen(function* () {
 });
 
 describe("HostResources.layer", () => {
+  it.effect("reports Windows memory pressure as unsupported", () =>
+    Effect.gen(function* () {
+      setup();
+      assert.deepEqual((yield* read).memoryPressure, { status: "unsupported" });
+    }).pipe(Effect.provide(mockedHost({}, "win32"))),
+  );
+
   it.effect("reports Linux pressure for the sampled host", () =>
     Effect.gen(function* () {
       setup();
@@ -102,7 +112,7 @@ describe("HostResources.layer", () => {
       });
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           "/proc/pressure/memory": [
             "some avg10=6.25 avg60=2.00 avg300=1.00 total=90000\nfull avg10=1.50 avg60=0.00 avg300=0.00 total=15000\n",
@@ -122,7 +132,7 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.cpuUtilization, 0.75);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           [`${cgroup}/cpu.max`]: ["100000 100000\n"],
           [`${cgroup}/cpu.stat`]: [
@@ -144,7 +154,7 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.availableMemoryBytes, GiB - 500 * MiB);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           [`${cgroup}/memory.max`]: [`${GiB}\n`],
         }),
@@ -163,7 +173,7 @@ describe("HostResources.layer", () => {
       assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.6, 1e-9);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           [`${cgroup}/cpu.max`]: ["200000 100000\n"],
         }),
@@ -180,7 +190,7 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.cpuUtilization, 1);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           "/proc/self/status": ["Name:\tnode\nCpus_allowed_list:\t4\n"],
           // CPU 1 is offline; the server's CPU 4 is saturated, everything else is idle.
@@ -207,7 +217,7 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.availableMemoryBytes, 2 * GiB);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           [`${cgroup}/memory.max`]: [`${GiB}\n`],
           [`${cgroup}/memory.current`]: [""],
@@ -224,7 +234,7 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.cpuCount, 8);
       assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.25, 1e-9);
       assert.strictEqual(snapshot.availableMemoryBytes, 2 * GiB);
-    }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
+    }).pipe(Effect.provide(mockedHost(unlimitedCgroup))),
   );
 
   it.effect("falls back to host load when the cgroup's cpu.stat is unreadable", () =>
@@ -236,7 +246,7 @@ describe("HostResources.layer", () => {
       assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.6, 1e-9);
     }).pipe(
       Effect.provide(
-        linuxHost({
+        mockedHost({
           ...unlimitedCgroup,
           [`${cgroup}/cpu.max`]: ["200000 100000\n"],
           [`${cgroup}/cpu.stat`]: [""],
