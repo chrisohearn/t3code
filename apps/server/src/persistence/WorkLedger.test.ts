@@ -74,7 +74,7 @@ it.effect(
           ownerKind: "jarvis",
           ownerName: "chief",
           updatedSince: first.updatedAt,
-        })).items,
+        })).items.map(({ provenance: _provenance, ...row }) => row),
       ).toEqual([updated]);
       expect((yield* ledger.query({ ownerKind: "vision" })).items).toEqual([]);
       // An offset timestamp names the same instant as its UTC form.
@@ -146,7 +146,7 @@ it.effect(
       expect((yield* ledger.query({ due: false })).items).toEqual([]);
       const change = { key: "wait", waitReason: null, nextCheckAt: null } as const;
       yield* ledger.upsert(change, "caller-b");
-      const unchanged = (yield* ledger.query({})).items[0]!;
+      const { provenance: _provenance, ...unchanged } = (yield* ledger.query({})).items[0]!;
       yield* TestClock.setTime(2000);
       expect(yield* ledger.upsert({ key: "wait" }, "caller-c")).toEqual({
         ...unchanged,
@@ -274,6 +274,8 @@ it.effect(
         },
         "caller",
       );
+      yield* sql`INSERT INTO work_ledger_history (work_key, changed_at, changed_by, changes_json)
+        VALUES ('run-key', '1970-01-01T00:00:00.000Z', 'fixture', '{"approval":{"before":null,"after":{"approvedBy":"user"}}}')`;
       yield* ledger.upsert(
         { key: "done", title: "Done", ownerKind: "human", ownerName: "Chris", status: "done" },
         "caller",
@@ -316,6 +318,8 @@ it.effect(
         { key: "z", title: "No thread", ownerKind: "human", ownerName: "Chris" },
         "caller",
       );
+      yield* sql`INSERT INTO work_ledger_history (work_key, changed_at, changed_by, changes_json)
+        VALUES ('z', '1970-01-02T01:00:00.000Z', 'fixture', '{"approval":{"before":null,"after":{"approvedBy":"user"}}}')`;
       const page = yield* ledger.portfolio({ limit: 1 });
       yield* ledger.upsert({ key: "run-key" }, "caller");
       yield* sql`UPDATE orchestration_v2_projection_runs SET completed_at = '1970-01-01T00:00:02.000Z' WHERE run_id = 'run-1'`;
@@ -803,4 +807,137 @@ it.effect("backfills recognized blockers and preserves legacy thread link destin
       ).toBe(true);
     }
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("marks frozen native human waits historical and suppresses live pending decisions", () =>
+  Effect.gen(function* () {
+    const ledger = yield* WorkLedger.WorkLedger;
+    const sql = yield* SqlClient.SqlClient;
+    yield* TestClock.setTime(Date.parse("2026-11-20T12:00:00.000Z"));
+    const item = yield* ledger.upsert(
+      {
+        key: "legacy-human-wait",
+        title: "Historical question",
+        ownerKind: "human",
+        ownerName: "Chris",
+        ownerThreadId: ThreadId.make("historical-owner"),
+        status: "waiting_on_human",
+        waitReason: "decision",
+      },
+      "migration-reader",
+    );
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, payload_json)
+      VALUES ('historical-run', 'historical-owner', 1, 'codex', 'codex', 'completed', ${item.updatedAt}, '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+      (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+      VALUES ('historical-request', 'historical-owner', 'node-1', 'question', 'pending', ${item.updatedAt}, '{}')`;
+    const rowBefore = yield* sql`SELECT * FROM work_ledger WHERE work_key = 'legacy-human-wait'`;
+    const historyBefore =
+      yield* sql`SELECT * FROM work_ledger_history WHERE work_key = 'legacy-human-wait'`;
+
+    const queried = yield* ledger.query({ status: "waiting_on_human" });
+    expect(queried.items[0]).toMatchObject({
+      key: item.key,
+      status: "waiting_on_human",
+      provenance: {
+        canonical: false,
+        frozen: true,
+        asOf: item.updatedAt,
+        policy: "ADR 0020",
+        ledger: "dot-t3code-mcp",
+      },
+    });
+    const portfolio = yield* ledger.portfolio({});
+    expect(portfolio.items[0]).toMatchObject({
+      item: { key: item.key, status: "waiting_on_human" },
+      provenance: {
+        frozen: true,
+        canonical: false,
+        asOf: item.updatedAt,
+        policy: "ADR 0020",
+      },
+      latestRunId: null,
+      latestRunStatus: null,
+      pendingRequestCount: 0,
+      resultExcerpt: null,
+      staleWorker: false,
+    });
+    expect(yield* sql`SELECT * FROM work_ledger WHERE work_key = 'legacy-human-wait'`).toEqual(
+      rowBefore,
+    );
+    expect(
+      yield* sql`SELECT * FROM work_ledger_history WHERE work_key = 'legacy-human-wait'`,
+    ).toEqual(historyBefore);
+
+    const activeApproval = yield* ledger.upsert(
+      {
+        key: "approval-active",
+        title: "Current approved work",
+        ownerKind: "jarvis",
+        ownerName: "Jarvis",
+        ownerThreadId: ThreadId.make("approval-owner"),
+      },
+      "creator",
+    );
+    const verifiedApproval = {
+      approvedBy: "user",
+      sourceThreadId: "source-thread",
+      sourceItemId: "source-item",
+      sourceRunId: "source-run",
+      questionId: "q1",
+      quotedQuestion: "Approve this work?",
+      quotedAnswer: "Yes",
+      answeringClient: { sessionId: "session1", clientLabel: "paired" },
+      rowHash: "row-hash",
+      verifiedAt: activeApproval.updatedAt,
+      recordedBy: "server",
+    };
+    yield* sql`UPDATE work_ledger SET approval_json = ${JSON.stringify(verifiedApproval)} WHERE work_key = 'approval-active'`;
+    yield* sql`INSERT INTO work_ledger_history (work_key, changed_at, changed_by, changes_json)
+      VALUES ('approval-active', ${activeApproval.updatedAt}, 'verifier', ${JSON.stringify({ approval: { before: null, after: verifiedApproval } })})`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, payload_json)
+      VALUES ('approval-run', 'approval-owner', 1, 'codex', 'codex', 'running', ${activeApproval.updatedAt}, '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+      (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+      VALUES ('approval-request', 'approval-owner', 'approval-node', 'question', 'pending', ${activeApproval.updatedAt}, '{}')`;
+
+    const withdrawnApproval = yield* ledger.upsert(
+      {
+        key: "approval-withdrawn",
+        title: "Previously approved work",
+        ownerKind: "jarvis",
+        ownerName: "Jarvis",
+        ownerThreadId: ThreadId.make("withdrawn-owner"),
+      },
+      "creator",
+    );
+    yield* sql`INSERT INTO work_ledger_history (work_key, changed_at, changed_by, changes_json)
+      VALUES ('approval-withdrawn', ${withdrawnApproval.updatedAt}, 'verifier', '{"approval":{"before":{"approvedBy":"user"},"after":null}}')`;
+    const approvalRows = yield* ledger.query({});
+    expect(approvalRows.items.find((row) => row.key === "approval-active")?.provenance).toEqual({
+      canonical: true,
+      frozen: false,
+      asOf: activeApproval.updatedAt,
+      policy: null,
+      ledger: "t3code",
+    });
+    expect(approvalRows.items.find((row) => row.key === "approval-withdrawn")?.provenance).toEqual({
+      canonical: true,
+      frozen: false,
+      asOf: withdrawnApproval.updatedAt,
+      policy: null,
+      ledger: "t3code",
+    });
+    const approvalPortfolio = yield* ledger.portfolio({});
+    expect(approvalPortfolio.items.find((row) => row.item.key === "approval-active")).toMatchObject(
+      {
+        provenance: { canonical: true, frozen: false, ledger: "t3code" },
+        latestRunId: "approval-run",
+        latestRunStatus: "running",
+        pendingRequestCount: 1,
+      },
+    );
+  }).pipe(Effect.provide(WorkLedger.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );
