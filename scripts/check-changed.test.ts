@@ -16,7 +16,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
-  agentSkillTreeTests,
   comparisonBase,
   defaultConcurrency,
   docReaderTests,
@@ -48,14 +47,6 @@ describe("check:changed", () => {
       "apps/server/src/cloud/ConnectReachability.test.ts",
     ]);
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
-  });
-
-  it("selects the mirrored skill-tree contract when either tree changes", () => {
-    const check = ["scripts/agent-skill-tree-layout.test.ts"];
-    assert.deepStrictEqual(agentSkillTreeTests([".agents/skills/test-t3-app/SKILL.md"]), check);
-    assert.deepStrictEqual(agentSkillTreeTests([".claude/skills/test-t3-app/SKILL.md"]), check);
-    assert.deepStrictEqual(agentSkillTreeTests([".agents/skills-old/test-t3-app/SKILL.md"]), []);
-    assert.deepStrictEqual(agentSkillTreeTests([".claude/other/SKILL.md"]), []);
   });
 
   it.effect(

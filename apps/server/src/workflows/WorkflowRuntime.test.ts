@@ -87,10 +87,10 @@ const setup = Effect.fn("setup")(function* (
 });
 
 it.effect(
-  "every file in the folder defines workflows, and a saved file is verified before it runs",
+  "rejects invalid workflow edits before they reach disk and keeps definitions needed by an active run",
   () =>
     Effect.gen(function* () {
-      const { fileSystem, at, runtime } = yield* setup();
+      const { runtime } = yield* setup();
 
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
@@ -148,6 +148,31 @@ it.effect(
           (yield* definitions.read).files.map((file) => file.name),
           ["hold.ts"],
         );
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "keeps an active workflow definition after an incompatible edit while loading other valid files",
+  () =>
+    Effect.gen(function* () {
+      // Deliver external edits even if the folder watcher has not started yet.
+      const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
+        ...fileSystem,
+        watch: () => Stream.fromQueue(changed),
+      }));
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
+        const held = yield* workflows.start("hold", {}, { idempotencyKey: "h" });
+        yield* workflows.waitFor(held.runId, (run) => run.status === "waiting");
+
         // The same change made outside the app is refused as a whole: the file still reads as the
         // version that runs, until it is put back.
         const told = (wanted: boolean) =>
@@ -156,6 +181,7 @@ it.effect(
             Stream.runHead,
           );
         yield* fileSystem.writeFileString(at("hold.ts"), greet("hello"));
+        yield* Queue.offer(changed, { _tag: "Update", path: at("hold.ts") });
         yield* told(true);
         assert.deepStrictEqual(
           (yield* definitions.read).files.map((file) => file.workflows),
@@ -188,7 +214,27 @@ it.effect(
           problems: [],
         });
         yield* fileSystem.writeFileString(at("hold.ts"), hold);
+        yield* Queue.offer(changed, { _tag: "Update", path: at("hold.ts") });
         yield* told(false);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "runs saved workflows, preserves active runs across reloads, and keeps history after definitions are removed",
+  () =>
+    Effect.gen(function* () {
+      const { fileSystem, at, runtime } = yield* setup();
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
+        const held = yield* workflows.start("hold", {}, { idempotencyKey: "h" });
+        yield* workflows.waitFor(held.runId, (run) => run.status === "waiting");
 
         // A new file that passes is there from now on, and what it defines can be started.
         const saved = { changed: true, problems: [] };
@@ -202,8 +248,43 @@ it.effect(
         const freed = yield* workflows.waitFor(held.runId, (run) => run.status === "completed");
         assert.equal(freed.result, "go on");
 
+        // A file taken away takes its workflows with it.
+        assert.deepStrictEqual(yield* definitions.remove("greet.ts"), saved);
+        const gone = yield* workflows
+          .start("greet", {}, { idempotencyKey: "g4" })
+          .pipe(Effect.flip);
+        assert.equal(gone._tag, "WorkflowNotRegisteredError");
+        // With no file left, nothing runs, and the runs that ended can still be read.
+        assert.deepStrictEqual(yield* definitions.remove("hold.ts"), saved);
+        assert.equal((yield* workflows.get(held.runId)).run.status, "completed");
+        assert.includeMembers(
+          (yield* workflows.list()).map((run) => run.runId),
+          [held.runId, greeted.runId],
+        );
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "keeps the last good workflow definition after a broken external edit and loads a corrected file",
+  () =>
+    Effect.gen(function* () {
+      const { fileSystem, at, runtime } = yield* setup();
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
+        assert.deepStrictEqual(yield* definitions.save("greet.ts", greet("hello")), {
+          changed: true,
+          problems: [],
+        });
+
         // Someone breaks a file outside the app: its last good version keeps running, and the
-        // other files go on changing.
+        // other definitions stay available.
         const problem = (wanted: boolean) =>
           Workflows.wholeLists(workflows.watch).pipe(
             Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
@@ -234,19 +315,6 @@ it.effect(
         assert.equal(
           (yield* workflows.waitFor(fixed.runId, (run) => run.status === "completed")).result,
           "hi",
-        );
-        // A file taken away takes its workflows with it.
-        assert.deepStrictEqual(yield* definitions.remove("greet.ts"), saved);
-        const gone = yield* workflows
-          .start("greet", {}, { idempotencyKey: "g4" })
-          .pipe(Effect.flip);
-        assert.equal(gone._tag, "WorkflowNotRegisteredError");
-        // With no file left, nothing runs, and the runs that ended can still be read.
-        assert.deepStrictEqual(yield* definitions.remove("hold.ts"), saved);
-        assert.equal((yield* workflows.get(held.runId)).run.status, "completed");
-        assert.includeMembers(
-          (yield* workflows.list()).map((run) => run.runId),
-          [held.runId, greeted.runId],
         );
       }).pipe(
         Effect.provide(runtime),
