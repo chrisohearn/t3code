@@ -1104,11 +1104,27 @@ function runExecutedModel(
 }
 
 function threadRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns" | "runs">,
+  projection: Pick<OrchestrationV2ThreadProjection, "attempts" | "providerTurns" | "runs">,
   run: OrchestrationV2Run,
 ): OrchestratorMcpThreadRun {
   const stop = runStopDetail(run, projection.runs);
+  const original = projection.attempts.find(
+    (attempt) => attempt.runId === run.id && attempt.attemptOrdinal === 1,
+  );
   return {
+    ...(original === undefined
+      ? {}
+      : {
+          originalExecution: {
+            attemptId: original.id,
+            ...(original.startedModes === undefined
+              ? {}
+              : { configuredModes: original.startedModes }),
+            resolved: original.startedExecution ?? null,
+            reportedModel:
+              latestProviderTurnForAttempt(projection.providerTurns, original.id)?.model ?? null,
+          },
+        }),
     ...(stop === undefined ? {} : { stop }),
     runId: run.id,
     ordinal: run.ordinal,
@@ -1635,6 +1651,7 @@ const make = Effect.gen(function* () {
       const target = yield* threadManagement
         .getProjectThreadRecords(input, [
           "runs",
+          "attempts",
           "providerTurns",
           "runtimeRequests",
           "contextTransfers",
@@ -1651,12 +1668,19 @@ const make = Effect.gen(function* () {
       }),
       threadManagement.getRunCount(threadId),
     ]).pipe(Effect.mapError(threadManagementFailure));
-    const { providerTurns } = yield* threadManagement
-      .getProjectThreadRecords(input, ["providerTurns"], {
-        providerTurnAttemptIds: records.runs.flatMap((run) => run.activeAttemptId ?? []),
+    const originalAttemptIds = records.runs.map(({ id }) =>
+      IdAllocator.derive.runAttempt({ runId: id, attemptOrdinal: 1 }),
+    );
+    const { attempts, providerTurns } = yield* threadManagement
+      .getProjectThreadRecords(input, ["attempts", "providerTurns"], {
+        attemptIds: originalAttemptIds,
+        providerTurnAttemptIds: [
+          ...originalAttemptIds,
+          ...records.runs.flatMap((run) => run.activeAttemptId ?? []),
+        ],
       })
       .pipe(Effect.mapError(threadManagementFailure));
-    const target = { ...records, providerTurns, contextTransfers: [] };
+    const target = { ...records, attempts, providerTurns, contextTransfers: [] };
     return { parent, target, shell, revision, threadId, runCount } as const;
   });
 
@@ -3871,14 +3895,22 @@ const make = Effect.gen(function* () {
                 latestMessageOnly: true,
               })
               .pipe(Effect.mapError(threadManagementFailure));
-      const providerTurns =
-        run?.activeAttemptId == null
-          ? []
-          : (yield* threadManagement
-              .getThreadRecords(input.threadId, ["providerTurns"], {
-                providerTurnAttemptIds: [run.activeAttemptId],
+      const firstAttemptId =
+        run === undefined
+          ? undefined
+          : IdAllocator.derive.runAttempt({ runId: run.id, attemptOrdinal: 1 });
+      const execution =
+        run === undefined || firstAttemptId === undefined
+          ? { attempts: [], providerTurns: [] }
+          : yield* threadManagement
+              .getThreadRecords(input.threadId, ["attempts", "providerTurns"], {
+                attemptIds: [firstAttemptId],
+                providerTurnAttemptIds: [
+                  firstAttemptId,
+                  ...(run.activeAttemptId == null ? [] : [run.activeAttemptId]),
+                ],
               })
-              .pipe(Effect.mapError(threadManagementFailure))).providerTurns;
+              .pipe(Effect.mapError(threadManagementFailure));
       const latest = yield* threadManagement
         .getThreadRecords(input.threadId, ["messages"], {
           latestMessageOnly: true,
@@ -3913,7 +3945,7 @@ const make = Effect.gen(function* () {
       return {
         threadId: input.threadId,
         status: shell.activityRunStatus ?? shell.status,
-        run: run === undefined ? null : threadRun({ providerTurns, runs: continuationRuns }, run),
+        run: run === undefined ? null : threadRun({ ...execution, runs: continuationRuns }, run),
         lastAssistantMessage: summarize(records?.messages[0]),
         latestMessage: summarize(latest.messages[0]),
         pendingRequestIds: target.runtimeRequests

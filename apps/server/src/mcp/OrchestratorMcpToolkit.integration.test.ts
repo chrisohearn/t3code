@@ -428,6 +428,35 @@ describe("orchestrator MCP toolkit", () => {
         const delegatedChild = yield* orchestrator.getThreadProjection(
           localChild(delegated.childThreadId),
         );
+        expect(delegatedChild.runs[0]).toMatchObject({
+          id: delegatedStart.childRunId,
+          modelSelection: { instanceId: codexInstanceId, model: codexModel },
+        });
+        expect(delegatedChild.providerTurns).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              runAttemptId: delegatedChild.runs[0]?.activeAttemptId,
+              status: "completed",
+            }),
+          ]),
+        );
+        const originalRun = yield* invoke("t3_thread_result", {
+          threadId: localChild(delegated.childThreadId),
+          runId: delegatedStart.childRunId,
+        });
+        expect(originalRun.structuredContent).toMatchObject({
+          run: {
+            runId: delegatedStart.childRunId,
+            originalExecution: {
+              attemptId: delegatedChild.runs[0]?.activeAttemptId,
+              resolved: {
+                modelSelection: { instanceId: codexInstanceId, model: codexModel },
+                runtimeMode: expect.any(String),
+                interactionMode: "default",
+              },
+            },
+          },
+        });
         expect(delegatedChild.thread.lineage.relationshipToParent).toBe("subagent");
         expect(isProviderNativeSubagentThread(delegatedChild.thread)).toBe(false);
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
