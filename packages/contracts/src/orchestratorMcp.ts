@@ -611,6 +611,7 @@ export const OrchestratorMcpThreadResultInput = Schema.Struct({
 export type OrchestratorMcpThreadResultInput = typeof OrchestratorMcpThreadResultInput.Type;
 const OrchestratorMcpMessageSummary = Schema.Struct({
   messageId: MessageId,
+  postOnly: Schema.optional(Schema.Boolean),
   role: Schema.optional(Schema.Literals(["user", "assistant", "system"])),
   text: Schema.String,
   truncated: Schema.Boolean,
@@ -653,6 +654,7 @@ export const OrchestratorMcpThreadPostInput = Schema.Struct({
 export type OrchestratorMcpThreadPostInput = typeof OrchestratorMcpThreadPostInput.Type;
 export const OrchestratorMcpThreadPostResult = Schema.Struct({
   threadId: ThreadId,
+  postOnly: Schema.optional(Schema.Literal(true)),
   link: Schema.String,
   messageId: MessageId,
   ...SnoozeNotice,
