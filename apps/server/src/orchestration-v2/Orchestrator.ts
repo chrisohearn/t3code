@@ -14040,7 +14040,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          status: "starting",
+          ...(command.worktreeCreation === undefined
+            ? {}
+            : { worktreeCreation: command.worktreeCreation }),
+        },
       });
       yield* Ref.update(effects, (existing) => [
         ...existing,

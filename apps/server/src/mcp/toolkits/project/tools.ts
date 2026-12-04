@@ -24,6 +24,7 @@ import {
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
+  EnvironmentId,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
@@ -45,6 +46,7 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
+import * as GitWorkflow from "../../../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { McpAttachmentInput } from "../attachment/input.ts";
@@ -86,6 +88,44 @@ const ProjectReadTool = Tool.make("t3_project_read", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const repositoryParameters = {
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: ProjectId,
+};
+const repositoryTool = {
+  ...shared,
+  dependencies: [...shared.dependencies, GitVcsDriver.GitVcsDriver, GitWorkflow.GitWorkflowService],
+  success: Schema.Struct({
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    repository: Schema.Struct({
+      host: Schema.String,
+      owner: Schema.String,
+      name: Schema.String,
+    }),
+    baseRef: Schema.String,
+    commitSha: Schema.NullOr(Schema.String),
+  }),
+};
+const ProjectRepositoryReadTool = Tool.make("t3_project_repository_read", {
+  ...repositoryTool,
+  description: "Inspect a registered project's Git repository and locally resolved base.",
+  parameters: Schema.Struct({
+    ...repositoryParameters,
+    baseRef: Schema.optional(TrimmedNonEmptyString),
+  }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+const ProjectRepositoryFetchTool = Tool.make("t3_project_repository_fetch", {
+  ...repositoryTool,
+  description:
+    "Fetch and resolve a branch or full commit ID from a registered project's Git remote.",
+  parameters: Schema.Struct({
+    ...repositoryParameters,
+    baseRef: TrimmedNonEmptyString,
+  }),
+}).annotate(Tool.Destructive, false);
 const ProjectCreateTool = Tool.make("t3_project_create", {
   ...shared,
   description:
@@ -221,6 +261,8 @@ export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
   ProjectListTool,
   ProjectReadTool,
+  ProjectRepositoryReadTool,
+  ProjectRepositoryFetchTool,
   ProjectCreateTool,
   ProjectUpdateTool,
   ProjectDeleteTool,

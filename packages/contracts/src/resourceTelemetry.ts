@@ -6,12 +6,24 @@ import { DesktopUpdateChannelSchema, DesktopUpdateStateSchema } from "./ipc.ts";
 
 export const RESOURCE_MONITOR_PROTOCOL_VERSION = 3 as const;
 
+const PressurePercent = Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 }));
+export const HostMemoryPressure = Schema.Union([
+  Schema.Struct({ status: Schema.Literals(["unsupported", "unavailable"]) }),
+  Schema.Struct({
+    status: Schema.Literal("available"),
+    someAvg10: PressurePercent,
+    fullAvg10: PressurePercent,
+  }),
+]);
+export type HostMemoryPressure = typeof HostMemoryPressure.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   cpuCount: NonNegativeInt,
   availableMemoryBytes: NonNegativeInt,
   totalMemoryBytes: NonNegativeInt,
+  memoryPressure: Schema.optional(HostMemoryPressure),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

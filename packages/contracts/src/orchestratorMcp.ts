@@ -52,6 +52,7 @@ import {
   OrchestrationV2RunStatus,
   OrchestrationV2RunAttempt,
   OrchestrationV2StartedExecution,
+  OrchestrationV2WorktreeCreation,
   OrchestrationV2RunStop,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
@@ -538,6 +539,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
+  worktreeCreation: Schema.optional(OrchestrationV2WorktreeCreation),
   originalExecution: Schema.optional(
     Schema.Struct({
       attemptId: RunAttemptId,

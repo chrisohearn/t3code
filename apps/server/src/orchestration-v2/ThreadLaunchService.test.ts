@@ -253,6 +253,7 @@ function makeHarness(options: HarnessOptions = {}) {
       fetchWorktreeBaseCommit:
         options.fetchWorktreeBaseCommit ??
         (() => Effect.succeed({ commitSha: "remote-main-sha", remoteRefName: "origin/main" })),
+      resolveCommit: () => Effect.succeed({ commitSha: "actual-checkout-sha" }),
       hasCommit: options.hasCommit ?? (() => Effect.succeed(false)),
       hasRefNamed: () => Effect.succeed(true),
       currentBranch: () => Effect.succeed(null),
@@ -1646,6 +1647,7 @@ const withRealGitRepo = <A, E, R>(
           git.createWorktree({ ...input, cwd, path: worktreePath }, progress),
         ...options,
         git: {
+          resolveCommit: git.resolveCommit,
           resolveWorktreeBaseRemote: (input) => git.resolveWorktreeBaseRemote({ ...input, cwd }),
           resolvePrimaryRemoteName: () => git.resolvePrimaryRemoteName(cwd),
           resolveDefaultBranchName: (_cwd, remoteName) =>
@@ -1682,6 +1684,7 @@ const launchFromBase = (harness: ReturnType<typeof makeHarness>, baseRef: string
     );
     const projection = yield* preparationSettled(launched.threadId);
     assert.equal(projection.runs[0]?.status, "starting");
+    return projection.runs[0];
   }).pipe(Effect.provide(harness.layer));
 
 it.effect("re-bases a stored base that no longer exists on the remote default branch", () =>
@@ -1698,7 +1701,14 @@ it.effect("re-bases a stored base that no longer exists on the remote default br
       yield* command(cwd, ["commit", "--allow-empty", "-m", "local only"]);
 
       // Tasks saved before the base followed the default branch still record "main".
-      yield* launchFromBase(harness(), "main");
+      const run = yield* launchFromBase(harness(), "main");
+      assert.deepEqual(run?.worktreeCreation, {
+        projectId,
+        path: worktreePath,
+        branch: "feature",
+        commitSha: remoteHead,
+        originalRunId: run?.id,
+      });
       assert.equal((yield* command(worktreePath, ["rev-parse", "HEAD"])).stdout.trim(), remoteHead);
     }),
   ),

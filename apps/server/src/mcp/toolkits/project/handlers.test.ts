@@ -1,3 +1,4 @@
+import * as GitWorkflow from "../../../git/GitWorkflowService.ts";
 import * as McpClientThreads from "../../../persistence/McpClientThreads.ts";
 import * as ThreadLaunchMcp from "../../ThreadLaunchMcpService.ts";
 import * as ThreadRoles from "../../../persistence/ThreadRoles.ts";
@@ -56,9 +57,89 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
+it.effect.each([
+  { runtimeModeCeiling: "full-access", sourceControlWrite: true },
+  { runtimeModeCeiling: "full-access", sourceControlWrite: false },
+  { runtimeModeCeiling: "approval-required", sourceControlWrite: false },
+] as const)(
+  "repository fetch checks both runtime and source-control authorization ($runtimeModeCeiling / $sourceControlWrite)",
+  ({ runtimeModeCeiling, sourceControlWrite }) =>
+    Effect.gen(function* () {
+      const commitSha = "acf12".repeat(8);
+      const workspaceRoot = "/registered-repo";
+      const { projectId, dependencies: base } = clientLaunchHarness({
+        runtimeModeCeiling,
+        sourceControlWrite,
+        launched: [],
+        workspaceRoot,
+      });
+      let fetched = 0;
+      const dependencies = Layer.mergeAll(
+        base,
+        Layer.mock(GitWorkflow.GitWorkflowService)({}),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+          execute: ({ cwd, args }) =>
+            Effect.sync(() => {
+              expect(cwd).toBe(workspaceRoot);
+              expect(args).toEqual(["remote", "get-url", "--", "origin"]);
+              return {
+                stdout: "git@github.com:Team/Target.git\n",
+                stderr: "",
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              };
+            }),
+          resolveCommit: (input) =>
+            Effect.sync(() => {
+              expect(input).toEqual({ cwd: workspaceRoot, revision: commitSha });
+              return { commitSha };
+            }),
+          fetchRefCommit: (input) =>
+            Effect.sync(() => {
+              expect(input).toEqual({ cwd: workspaceRoot, ref: commitSha });
+              fetched++;
+              return { commitSha };
+            }),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const evidence = {
+        environmentId: "environment",
+        projectId,
+        repository: { host: "github.com", owner: "team", name: "target" },
+        baseRef: commitSha,
+        commitSha,
+      };
+      const params = { projectId, baseRef: commitSha };
+      const inspected = yield* toolkit
+        .handle("t3_project_repository_read", params)
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      expect(inspected.at(-1)?.result).toEqual(evidence);
+      const refreshed = yield* toolkit
+        .handle("t3_project_repository_fetch", params)
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      if (sourceControlWrite) {
+        expect(refreshed.at(-1)?.result).toEqual(evidence);
+        expect(fetched).toBe(1);
+      } else {
+        expect(refreshed.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+        expect(fetched).toBe(0);
+      }
+    }),
+);
+
 const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
   readonly defaultRuntimeMode?: RuntimeMode;
+  readonly sourceControlWrite?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly fallbackModel?: ModelSelection;
@@ -135,6 +216,7 @@ const clientLaunchHarness = (input: {
         sessionId: "session-1",
         label: "Claude Code",
         access: input.runtimeModeCeiling,
+        sourceControlWrite: input.sourceControlWrite ?? input.runtimeModeCeiling === "full-access",
         hostedAppUrl: input.hostedAppUrl,
       },
       issuedAt: 0,

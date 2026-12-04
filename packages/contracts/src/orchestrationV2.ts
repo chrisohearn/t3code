@@ -899,6 +899,14 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+export const OrchestrationV2WorktreeCreation = Schema.Struct({
+  projectId: ProjectId,
+  path: Schema.String,
+  branch: Schema.String,
+  commitSha: Schema.String,
+  originalRunId: RunId,
+});
+
 export const OrchestrationV2Run = Schema.Struct({
   clientRequestId: Schema.optional(TrimmedNonEmptyString),
   id: RunId,
@@ -944,6 +952,7 @@ export const OrchestrationV2Run = Schema.Struct({
     }),
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
+  worktreeCreation: Schema.optional(OrchestrationV2WorktreeCreation),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
@@ -3856,6 +3865,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
+    worktreeCreation: Schema.optional(OrchestrationV2WorktreeCreation),
   }),
   Schema.Struct({
     type: Schema.Literal("notification.delivery.accept"),

@@ -92,6 +92,26 @@ const read = Effect.gen(function* () {
 });
 
 describe("HostResources.layer", () => {
+  it.effect("reports Linux pressure for the sampled host", () =>
+    Effect.gen(function* () {
+      setup();
+      assert.deepEqual((yield* read).memoryPressure, {
+        status: "available",
+        someAvg10: 6.25,
+        fullAvg10: 1.5,
+      });
+    }).pipe(
+      Effect.provide(
+        linuxHost({
+          ...unlimitedCgroup,
+          "/proc/pressure/memory": [
+            "some avg10=6.25 avg60=2.00 avg300=1.00 total=90000\nfull avg10=1.50 avg60=0.00 avg300=0.00 total=15000\n",
+          ],
+        }),
+      ),
+    ),
+  );
+
   it.effect("reports the CPU quota and usage of the server's cgroup", () =>
     Effect.gen(function* () {
       setup();
