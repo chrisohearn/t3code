@@ -1157,23 +1157,26 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
       },
       runs: [],
       visibleTurnItems: [
-        {
-          position: 0,
-          visibility: "inherited",
-          sourceThreadId: threadId,
-          sourceItemId: "item-1",
-          item: {
-            id: "item-1",
-            type: "assistant_message",
-            messageId: "assistant-1",
-            status: "completed",
-            title: null,
-            text: "Foreign thread said hello",
-            createdAt: now,
-            updatedAt: now,
-          },
+        { inputIntent: "turn_start", postOnly: true },
+        { inputIntent: "post" },
+        { inputIntent: "turn_start" },
+      ].map((encoding, position) => ({
+        position,
+        visibility: "inherited",
+        sourceThreadId: threadId,
+        sourceItemId: `item-${position}`,
+        item: {
+          ...encoding,
+          id: `item-${position}`,
+          type: "user_message",
+          messageId: `message-${position}`,
+          status: "completed",
+          title: null,
+          text: `Foreign message ${position}`,
+          createdAt: now,
+          updatedAt: now,
         },
-      ],
+      })),
       attempts: [],
       providerTurns: [],
       runtimeRequests: [],
@@ -1204,7 +1207,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
           getTimelinePage: (threadId) =>
             Effect.succeed({
               items: foreignProjection(threadId).visibleTurnItems,
-              totalItems: 1,
+              totalItems: foreignProjection(threadId).visibleTurnItems.length,
               hasMore: false,
               hasEarlier: false,
             }),
@@ -1262,7 +1265,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
     const foreign = yield* service.readThread(makeScope(), { threadId: foreignThreadId });
     expect(foreign.thread.threadId).toBe(foreignThreadId);
     expect(foreign.thread.projectId).toBe(foreignProjectId);
-    expect(foreign.items.map((item) => item.text)).toEqual(["Foreign thread said hello"]);
+    expect(foreign.items.map((item) => item.postOnly)).toEqual([true, true, undefined]);
 
     const posted = yield* service.postToThread(makeScope(), {
       threadId: foreignThreadId,
@@ -1275,6 +1278,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
       clientRequestId: "post-1",
     });
     expect(retried).toEqual(posted);
+    expect(posted.postOnly).toBe(true);
     expect(posts[0]).toMatchObject({
       type: "message.dispatch",
       postOnly: true,

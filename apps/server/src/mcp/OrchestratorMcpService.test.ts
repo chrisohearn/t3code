@@ -6437,6 +6437,7 @@ describe("OrchestratorMcpService thread lookup", () => {
           assert.deepEqual(result.pullRequests, []);
           expect(result.latestMessage).toMatchObject({
             messageId: "inbox-post",
+            postOnly: true,
             role: "user",
             senderClient: {
               sessionId: "01234567",
@@ -6517,6 +6518,7 @@ describe("OrchestratorMcpService thread lookup", () => {
                     messages: [
                       {
                         id: MessageId.make("inbox-post"),
+                        postOnly: true,
                         role: "user",
                         text: "hello",
                         createdBy: "agent",

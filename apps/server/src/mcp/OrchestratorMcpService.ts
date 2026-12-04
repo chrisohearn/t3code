@@ -1287,7 +1287,8 @@ function timelineItem(input: {
             : { answeringClient: input.row.item.questionAnswer.answeringClient }),
         }
       : {}),
-    ...(input.row.item.type === "user_message" && input.row.item.inputIntent === "post"
+    ...(input.row.item.type === "user_message" &&
+    (input.row.item.postOnly === true || input.row.item.inputIntent === "post")
       ? { postOnly: true }
       : {}),
     type: input.row.item.type,
@@ -3943,6 +3944,7 @@ const make = Effect.gen(function* () {
           role: message.role,
           text: chars.slice(0, maxChars).join(""),
           truncated: chars.length > maxChars,
+          ...(message.postOnly === undefined ? {} : { postOnly: message.postOnly }),
           createdBy: message.createdBy,
           creationSource: message.creationSource,
           ...(message.senderThreadId === undefined
@@ -4147,6 +4149,7 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),
         messageId,
+        postOnly: true as const,
         ...(yield* snoozeOutcome(input.threadId, target.thread.snoozedUntil, "posted")),
       };
     }),
