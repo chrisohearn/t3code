@@ -379,6 +379,18 @@ const decodeCheckpoint = Schema.decodeUnknownOption(
     checkpoint_revision: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   }),
 );
+function checkpointEnvelopeProblem(schema: Readonly<Record<string, Schema.Json>>): string | null {
+  const properties = schema.properties;
+  const keys = ["completion", "run_id"];
+  const declared =
+    typeof properties === "object" && properties !== null && !Array.isArray(properties)
+      ? properties
+      : {};
+  if (schema.additionalProperties === false && keys.some((key) => !Object.hasOwn(declared, key)))
+    return "A closed scheduled output schema must declare completion and run_id.";
+  return null;
+}
+
 const MAX_CHECKPOINT_CONTINUATIONS = 8;
 const REQUIRED_OUTPUT_MISSING = "The run ended without its required output.";
 const REQUIRED_OUTPUT_INCOMPLETE = "The run submitted an incomplete checkpoint.";
@@ -1112,10 +1124,11 @@ export const layer = Layer.effect(
           ...thread,
           commandId: CommandId.make(continuationId),
           messageId: continuationId,
+          scheduledTaskId: taskId,
           text: `Continue the scheduled occurrence for original run ${originalRunId} in this thread. Verify what already happened before repeating any effect. Submit its structured result with the original run_id. For incomplete work, submit checkpoint_revision only for documented forward progress beyond ${checkpointRevision}.`,
           attachments: [],
-          createdBy: task.createdBy,
-          creationSource: task.creationSource,
+          createdBy: "system",
+          creationSource: "server",
           mode: "queue",
           respectSnooze: true,
           outputSchema,
@@ -2122,9 +2135,9 @@ export const layer = Layer.effect(
       const problem =
         outputSchema == null
           ? null
-          : outputRequestProblem(outputSchema, {
+          : (outputRequestProblem(outputSchema, {
               text: input.prompt,
-            });
+            }) ?? checkpointEnvelopeProblem(outputSchema));
       if (problem !== null) return yield* taskError(problem, { taskId: id });
       const task: ScheduledTask = {
         id,

@@ -11024,12 +11024,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect(
-    "a later completed run releases snooze-held messages only once the thread is awake",
-    () =>
+  it.effect.each(["outside send", "scheduled continuation"] as const)(
+    "a later completed run releases a snooze-held %s only once the thread is awake",
+    (kind) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const threadId = ThreadId.make("runtime-layer-snooze-held-release");
+        const threadId = ThreadId.make(`runtime-layer-snooze-held-release:${kind}`);
         const { send, runFor, end, releasedAfter } = yield* queueTestThread(threadId);
         const message = (key: string, extra: object) =>
           orchestrator.dispatch({
@@ -11052,7 +11052,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           snoozedUntil: "2099-01-01T00:00:00.000Z",
         });
-        yield* message("held", { respectSnooze: true });
+        yield* message("held", {
+          respectSnooze: true,
+          ...(kind === "scheduled continuation"
+            ? {
+                scheduledTaskId: ScheduledTaskId.make("task:output-continuation"),
+                createdBy: "system",
+                creationSource: "server",
+              }
+            : {}),
+        });
         assert.isTrue((yield* runFor("held")).snoozeDeferred);
 
         // A background wake runs and completes while the thread sleeps: the held turn stays held.

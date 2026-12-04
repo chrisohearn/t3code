@@ -645,6 +645,9 @@ it.effect.each([
                 `scheduled-output-continuation:${originalMessageId}:${revision}`,
               );
               assert.isTrue(input.respectSnooze);
+              assert.equal(input.scheduledTaskId, "task:quota");
+              assert.equal(input.createdBy, "system");
+              assert.equal(input.creationSource, "server");
               assert.equal(input.mode, "queue");
               yield* Ref.update(continuations, (count) => count + 1);
               return { run: { id: `run:continuation:${step + 1}` } } as never;
@@ -762,7 +765,7 @@ it.effect.each([
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert({
+      const taskInput = {
         id: ScheduledTaskId.make("task:quota"),
         title: "Quota bookkeeping",
         prompt: "Update the notes",
@@ -775,7 +778,21 @@ it.effect.each([
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
         interactionMode: "default",
-      });
+      } as const;
+      if (requiredOutputSchema !== undefined) {
+        const invalid = yield* service
+          .upsert({
+            ...taskInput,
+            requiredOutputSchema: {
+              type: "object",
+              properties: { completion: { const: "complete" } },
+              additionalProperties: false,
+            },
+          })
+          .pipe(Effect.flip);
+        assert.include(invalid.message, "must declare completion and run_id");
+      }
+      const { task } = yield* service.upsert(taskInput);
       const dispatched = yield* service.runNow({ id: task.id });
       if (outcome.heldWarning) {
         const sql = yield* SqlClient.SqlClient;
