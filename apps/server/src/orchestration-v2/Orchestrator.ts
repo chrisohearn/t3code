@@ -8133,7 +8133,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const automaticWake =
       command.notification !== undefined ||
       command.delegatedCompletion !== undefined ||
-      command.scheduledTaskId !== undefined ||
+      (command.scheduledTaskId !== undefined && command.respectSnooze !== true) ||
       serverNotice;
     // A sender that respects the snooze keeps its dated hold (a usage-limit snooze is no one's).
     // While the thread is snoozed as the sidebar shows it, a turn waits behind its last run; a
