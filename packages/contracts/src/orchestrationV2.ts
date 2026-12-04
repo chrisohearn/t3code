@@ -2482,7 +2482,37 @@ export const OrchestrationV2DomainEvent = Schema.Union([
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
+const SavedDeliveryRun = Schema.Struct({
+  id: OrchestrationV2Run.fields.id,
+  threadId: OrchestrationV2Run.fields.threadId,
+  status: OrchestrationV2Run.fields.status,
+  startedAt: OrchestrationV2Run.fields.startedAt,
+  completedAt: OrchestrationV2Run.fields.completedAt,
+});
+
+const SavedDialogDelivery = Schema.Struct({
+  dialog: OrchestrationV2TurnItem,
+  request: Schema.NullOr(
+    Schema.Struct({
+      id: OrchestrationV2RuntimeRequest.fields.id,
+      status: OrchestrationV2RuntimeRequest.fields.status,
+      answers: OrchestrationV2RuntimeRequest.fields.answers,
+    }),
+  ),
+  message: Schema.Struct({
+    id: OrchestrationV2ConversationMessage.fields.id,
+    threadId: OrchestrationV2ConversationMessage.fields.threadId,
+    runId: OrchestrationV2ConversationMessage.fields.runId,
+    role: Schema.Literal("user"),
+    createdBy: Schema.Literal("user"),
+    creationSource: Schema.Literal("server"),
+  }),
+  askingRun: SavedDeliveryRun,
+  run: SavedDeliveryRun,
+});
+
 export const OrchestrationV2ThreadProjection = Schema.Struct({
+  savedDialogDelivery: Schema.optional(SavedDialogDelivery),
   thread: OrchestrationV2AppThread,
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
@@ -4378,6 +4408,7 @@ export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2Dispatc
 
 export const OrchestrationV2GetThreadProjectionInput = Schema.Struct({
   threadId: ThreadId,
+  savedDialogItemId: Schema.optional(TurnItemId),
 });
 export type OrchestrationV2GetThreadProjectionInput =
   typeof OrchestrationV2GetThreadProjectionInput.Type;

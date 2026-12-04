@@ -28,6 +28,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2SenderClient,
   type OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadProjection,
   type OrchestrationV2RuntimeRequest,
   ProjectId,
   type PullRequestCheck,
@@ -56,6 +57,9 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as Schema from "effect/Schema";
+import { projectThreadProjectionForWire } from "./WireProjection.ts";
+import { buildBoundedThreadProjection } from "./threadHistoryPaging.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -119,6 +123,9 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+
+const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjection);
+const decodeThreadProjection = Schema.decodeEffect(OrchestrationV2ThreadProjection);
 
 const layerPlatformTest = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
@@ -2928,6 +2935,138 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         .pipe(Effect.result);
       assert.equal(duplicate._tag, "Failure");
       assert.equal((yield* orchestrator.getThreadProjection(threadId)).messages.length, 1);
+    }),
+  );
+
+  it.effect("reads a saved async answer outside the ordinary snapshot window", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("saved-async-answer");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("saved-async-answer-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId: ProjectId.make("saved-async-answer-project"),
+        title: "Saved question",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("saved-async-answer-ask"),
+        threadId,
+        messageId: MessageId.make("saved-async-answer-ask"),
+        text: "Ask a question",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      });
+      const askingRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("saved-async-answer-ask-completed"),
+            type: "run.updated",
+            threadId,
+            runId: askingRun.id,
+            occurredAt: now,
+            payload: { ...askingRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      const { requestId, itemId } = yield* seedPendingQuestion(threadId, askingRun.id, {
+        type: "message",
+      });
+      const answers = { color: "Blue", sizes: ["Small"] };
+      yield* orchestrator
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("saved-async-answer-respond"),
+          threadId,
+          requestId,
+          answers,
+        })
+        .pipe(Effect.provideService(CommandActor, { kind: "owner_client" }));
+      const snapshot = (savedDialogItemId?: typeof itemId) =>
+        orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 1, savedDialogItemId });
+      const ordinary = (yield* snapshot()).projection;
+      assert.isUndefined(ordinary.savedDialogDelivery);
+      assert.isFalse(ordinary.turnItems.some((item) => item.id === itemId));
+      assert.isFalse(ordinary.runtimeRequests.some((request) => request.status === "pending"));
+      const selected = yield* snapshot(itemId);
+      const encoded = yield* encodeThreadProjection(
+        buildBoundedThreadProjection({
+          projection: projectThreadProjectionForWire(selected.projection),
+          snapshotSequence: selected.snapshotSequence,
+        }).projection,
+      );
+      const exact = (yield* decodeThreadProjection(encoded)).savedDialogDelivery;
+      assert.equal(exact?.askingRun.id, askingRun.id);
+      assert.equal(exact?.dialog.id, itemId);
+      assert.deepEqual(exact?.request?.answers, answers);
+      assert.equal(exact?.message.id, `async-answer:${requestId}`);
+      assert.equal(exact?.message.runId, exact?.run.id);
+      const delivering = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.id === exact?.run.id,
+      )!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("saved-async-answer-delivery-rolled-back"),
+            type: "run.updated",
+            threadId,
+            runId: delivering.id,
+            occurredAt: now,
+            payload: { ...delivering, status: "rolled_back", completedAt: now },
+          },
+        ],
+      });
+      assert.equal(
+        (yield* snapshot(itemId)).projection.savedDialogDelivery?.run.status,
+        "rolled_back",
+      );
+      assert.isUndefined(
+        (yield* snapshot(TurnItemId.make("different-dialog"))).projection.savedDialogDelivery,
+      );
+      const saved = exact?.dialog;
+      if (saved?.type !== "user_input_request") return yield* Effect.die("Expected saved question");
+      const changedAt = DateTime.add(now, { seconds: 1 });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("saved-async-answer-dialog-changed"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: changedAt,
+            payload: {
+              ...saved,
+              updatedAt: changedAt,
+              questions: [{ id: "color", header: "Color", question: "New question?", options: [] }],
+            },
+          },
+        ],
+      });
+      assert.isUndefined((yield* snapshot(itemId)).projection.savedDialogDelivery);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("saved-async-answer-dialog-cancelled"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: changedAt,
+            payload: { ...saved, status: "cancelled", updatedAt: changedAt },
+          },
+        ],
+      });
+      assert.isUndefined((yield* snapshot(itemId)).projection.savedDialogDelivery);
     }),
   );
 

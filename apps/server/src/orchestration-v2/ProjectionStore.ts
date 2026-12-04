@@ -468,7 +468,7 @@ const inheritsForkConversation = ({
 
 export type ProjectionRecordField = Exclude<
   keyof OrchestrationV2ThreadProjection,
-  "thread" | "updatedAt" | "visibleTurnItems"
+  "thread" | "updatedAt" | "visibleTurnItems" | "savedDialogDelivery"
 >;
 export type ProjectionRecords<K extends ProjectionRecordField> = Pick<
   OrchestrationV2ThreadProjection,
@@ -893,6 +893,7 @@ export interface ProjectionStoreV2Shape {
       readonly anchorItemId?: TurnItemId | undefined;
       readonly anchorThreadId?: ThreadId | undefined;
       readonly requiredRunId?: RunId | undefined;
+      readonly savedDialogItemId?: TurnItemId | undefined;
     },
   ) => Effect.Effect<
     {
@@ -8497,6 +8498,89 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ),
         );
 
+    const readSavedDialogDelivery = Effect.fn("ProjectionStore.readSavedDialogDelivery")(function* (
+      threadId: ThreadId,
+      itemId: TurnItemId,
+    ) {
+      const dialog = yield* getTurnItem({ threadId, itemId });
+      if (
+        dialog?.type !== "user_input_request" ||
+        dialog.status !== "completed" ||
+        dialog.runId === null
+      ) {
+        return undefined;
+      }
+      const request = yield* getRuntimeRequest(threadId, dialog.requestId);
+      if (
+        request !== undefined &&
+        (request.status !== "resolved" || request.responseCapability.type !== "message")
+      ) {
+        return undefined;
+      }
+      const messageId = MessageId.make(`async-answer:${dialog.requestId}`);
+      const message = (yield* getMessagesById(threadId, [messageId])).get(messageId);
+      if (
+        message?.role !== "user" ||
+        message.createdBy !== "user" ||
+        message.creationSource !== "server" ||
+        message.runId === null
+      ) {
+        return undefined;
+      }
+      // The caller can name a message ID. Only the answer transaction can attest its delivery.
+      const delivery = yield* sql<{ readonly present: number }>`
+          SELECT 1 AS present
+          FROM orchestration_events d INDEXED BY idx_orchestration_events_agent_stream_sequence
+          JOIN orchestration_command_receipts r ON r.command_id = d.command_id
+          JOIN orchestration_events m ON m.command_id = d.command_id
+          WHERE d.application_event_version = 2 AND d.aggregate_kind = 'thread'
+            AND d.stream_id = ${threadId} AND d.event_type = 'turn-item.updated'
+            AND json_extract(d.payload_json, '$.id') = ${itemId}
+            AND json_extract(d.payload_json, '$.requestId') = ${dialog.requestId}
+            AND json_extract(d.payload_json, '$.status') = 'completed'
+            AND json_extract(d.payload_json, '$.updatedAt') = ${DateTime.formatIso(dialog.updatedAt)}
+            AND r.command_type = 'runtime-request.respond' AND r.status = 'accepted'
+            AND m.application_event_version = 2 AND m.aggregate_kind = 'thread'
+            AND m.stream_id = ${threadId} AND m.event_type = 'message.updated'
+            AND json_extract(m.payload_json, '$.id') = ${messageId}
+            AND json_extract(m.payload_json, '$.runId') = ${message.runId}
+            AND json_extract(m.payload_json, '$.creationSource') = 'server'
+          LIMIT 1
+        `;
+      if (delivery.length === 0) return undefined;
+      const run = yield* getRun(threadId, message.runId);
+      const askingRun = yield* getRun(threadId, dialog.runId);
+      if (!run || !askingRun) return undefined;
+      const lifecycle = (value: typeof run) => ({
+        id: value.id,
+        threadId: value.threadId,
+        status: value.status,
+        startedAt: value.startedAt,
+        completedAt: value.completedAt,
+      });
+      return {
+        dialog,
+        request:
+          request === undefined
+            ? null
+            : {
+                id: request.id,
+                status: request.status,
+                answers: request.answers,
+              },
+        message: {
+          id: message.id,
+          threadId: message.threadId,
+          runId: message.runId,
+          role: message.role,
+          createdBy: message.createdBy,
+          creationSource: message.creationSource,
+        } as const,
+        askingRun: lifecycle(askingRun),
+        run: lifecycle(run),
+      };
+    });
+
     const getThreadSnapshotWindow: ProjectionStoreV2Shape["getThreadSnapshotWindow"] = (
       threadId,
       options,
@@ -8564,10 +8648,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND aggregate_kind = 'thread'
                 AND stream_id = ${threadId}
             `;
+            const savedDialogDelivery =
+              options.savedDialogItemId === undefined
+                ? undefined
+                : yield* readSavedDialogDelivery(threadId, options.savedDialogItemId);
             return {
               schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
               snapshotSequence: rows[0]?.snapshot_sequence ?? 0,
-              projection: windowProjection,
+              projection:
+                savedDialogDelivery === undefined
+                  ? windowProjection
+                  : { ...windowProjection, savedDialogDelivery },
             };
           }),
         )

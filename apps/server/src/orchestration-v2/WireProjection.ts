@@ -325,8 +325,14 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const saved = projection.savedDialogDelivery;
   return {
     ...projection,
+    ...(saved === undefined
+      ? {}
+      : {
+          savedDialogDelivery: { ...saved, dialog: projectTurnItemForWire(saved.dialog) },
+        }),
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     turnItems: projection.turnItems.map(project),
