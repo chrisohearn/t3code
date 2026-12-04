@@ -14,6 +14,7 @@ import {
   PositiveInt,
   ProjectId,
   RunId,
+  RunAttemptId,
   RuntimeRequestId,
   ScheduledTaskId,
   SecretRef,
@@ -49,6 +50,8 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
+  OrchestrationV2RunAttempt,
+  OrchestrationV2StartedExecution,
   OrchestrationV2RunStop,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
@@ -535,6 +538,14 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
+  originalExecution: Schema.optional(
+    Schema.Struct({
+      attemptId: RunAttemptId,
+      configuredModes: OrchestrationV2RunAttempt.fields.startedModes,
+      resolved: Schema.NullOr(OrchestrationV2StartedExecution),
+      reportedModel: OrchestratorMcpExecutedModel,
+    }),
+  ),
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),

@@ -2262,6 +2262,11 @@ export const layer: Layer.Layer<
           : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
         status: "running",
         startedAt: now,
+        startedExecution: {
+          modelSelection: run.modelSelection,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+        },
         startedModes: {
           runtimeMode: projection.thread.runtimeMode,
           interactionMode: projection.thread.interactionMode,

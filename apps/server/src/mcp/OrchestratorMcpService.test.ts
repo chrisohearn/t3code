@@ -5613,7 +5613,34 @@ describe("OrchestratorMcpService provider resolution", () => {
           ],
         } as const;
         const override = [{ id: "reasoningEffort", value: "max" }] as const;
+        const claudeParent = {
+          instanceId: ProviderInstanceId.make("claudeAgent_claude_team"),
+          model: "claude-opus-5-5",
+          options: [],
+        };
+        const highEffort = [{ id: "reasoningEffort", value: "high" }] as const;
         const cases = [
+          {
+            name: "Codex Astra array options from a Claude parent",
+            parent: claudeParent,
+            target: {
+              providerInstanceId: codexInstanceId,
+              driverKind: driver,
+              model: "gpt-6.2-astra",
+              options: highEffort,
+            },
+            expected: { instanceId: codexInstanceId, model: "gpt-6.2-astra", options: highEffort },
+          },
+          {
+            name: "Codex Terra object options from a Claude parent",
+            parent: claudeParent,
+            target: {
+              providerInstanceId: codexInstanceId,
+              model: "gpt-6.1-terra",
+              options: { reasoningEffort: "high" },
+            },
+            expected: { instanceId: codexInstanceId, model: "gpt-6.1-terra", options: highEffort },
+          },
           {
             name: "partial override",
             target: { options: override },
@@ -5735,13 +5762,15 @@ describe("OrchestratorMcpService provider resolution", () => {
                   model: inherited.model,
                 }),
                 models: [
-                  ...[inherited.model, "other-model"].map((model) => ({
-                    slug: model,
-                    name: model,
-                    isCustom: false,
-                    capabilities: null,
-                    ...(model === inherited.model ? { aliases: ["gpt"] } : {}),
-                  })),
+                  ...[inherited.model, "other-model", "gpt-6.2-astra", "gpt-6.1-terra"].map(
+                    (model) => ({
+                      slug: model,
+                      name: model,
+                      isCustom: false,
+                      capabilities: null,
+                      ...(model === inherited.model ? { aliases: ["gpt"] } : {}),
+                    }),
+                  ),
                   {
                     slug: "ultracode-model",
                     name: "ultracode-model",
@@ -5801,7 +5830,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           yield* Effect.gen(function* () {
             const service = yield* OrchestratorMcpService.OrchestratorMcpService;
             const capabilities = yield* service.capabilities(scope);
-            assert.deepEqual(capabilities.inheritedOptions, inherited.options);
+            assert.deepEqual(
+              capabilities.inheritedOptions,
+              "parent" in testCase ? (testCase.parent.options ?? []) : inherited.options,
+            );
             yield* service.delegateTask(scope, {
               task: "Review the change.",
               target: yield* decodeTarget(testCase.target),
@@ -6373,11 +6405,18 @@ describe("OrchestratorMcpService thread lookup", () => {
       Effect.gen(function* () {
         const sent = yield* Ref.make(0);
         const runId = RunId.make("result-run");
+        const firstAttempt = IdAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+        const restartedAttempt = IdAllocator.derive.runAttempt({ runId, attemptOrdinal: 2 });
+        const originalSelection = {
+          ...launched.modelSelection,
+          model: "original-request",
+          options: [{ id: "serviceTier", value: "priority" }],
+        } as const;
         const run = {
           id: runId,
           ordinal: 1,
           status: "completed",
-          activeAttemptId: null,
+          activeAttemptId: restartedAttempt,
           modelSelection: launched.modelSelection,
           requestedAt: launched.createdAt,
           startedAt: launched.createdAt,
@@ -6385,7 +6424,12 @@ describe("OrchestratorMcpService thread lookup", () => {
         } as unknown as OrchestrationV2ThreadProjection["runs"][number];
         // A later silent run, such as idle compaction, is not the thread's result.
         const silent = { ...run, id: RunId.make("compaction-run"), ordinal: 2 };
-        const projection = { ...idleThreadProjection(launched), runs: [run, silent] };
+        const laterRuns = Array.from({ length: 55 }, (_, offset) => ({
+          ...run,
+          id: RunId.make(`later-run-${offset}`),
+          ordinal: offset + 3,
+        }));
+        const projection = { ...idleThreadProjection(launched), runs: [run, silent, ...laterRuns] };
         yield* Effect.gen(function* () {
           const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
           const result = yield* mcp.threadResult(client, { threadId: launched.id });
@@ -6404,6 +6448,17 @@ describe("OrchestratorMcpService thread lookup", () => {
           assert.equal(Array.from(result.lastAssistantMessage?.text ?? "").length, 4000);
           assert.equal(result.lastAssistantMessage?.truncated, true);
           assert.equal(result.run?.runId, runId);
+          assert.equal(result.run?.executedModel, "restart-report");
+          expect(result.run?.originalExecution).toEqual({
+            attemptId: firstAttempt,
+            configuredModes: { runtimeMode: "full-access", interactionMode: "default" },
+            resolved: {
+              modelSelection: originalSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            },
+            reportedModel: "original-report",
+          });
           const short = yield* mcp.threadResult(client, {
             threadId: launched.id,
             runId,
@@ -6429,7 +6484,33 @@ describe("OrchestratorMcpService thread lookup", () => {
                   runs: projection.runs.filter((run) => filter?.runIds?.includes(run.id)),
                 });
               },
-              getThreadRecords: (_id, _fields, filter) => {
+              getThreadRecords: (_id, fields, filter) => {
+                if ((fields as ReadonlyArray<string>).includes("attempts")) {
+                  assert.deepEqual(filter, {
+                    attemptIds: [firstAttempt],
+                    providerTurnAttemptIds: [firstAttempt, restartedAttempt],
+                  });
+                  return Effect.succeed({
+                    ...projection,
+                    attempts: [
+                      {
+                        id: firstAttempt,
+                        runId,
+                        attemptOrdinal: 1,
+                        startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+                        startedExecution: {
+                          modelSelection: originalSelection,
+                          runtimeMode: "approval-required",
+                          interactionMode: "default",
+                        },
+                      },
+                    ],
+                    providerTurns: [
+                      { runAttemptId: firstAttempt, model: "original-report", ordinal: 1 },
+                      { runAttemptId: restartedAttempt, model: "restart-report", ordinal: 2 },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection);
+                }
                 if (filter?.messageRoles === undefined)
                   return Effect.succeed({
                     ...projection,

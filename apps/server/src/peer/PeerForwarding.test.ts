@@ -123,6 +123,7 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
           ({
             thread,
             runs: [run("running")],
+            attempts: [],
             providerTurns: [],
             runtimeRequests: [
               {
