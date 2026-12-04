@@ -59,6 +59,7 @@ TRUSTED_REPOS="chrisohearn/t3code"
 # Release tags that count as server builds.
 TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-(preview|nightly)\.[0-9]{8}\.[0-9]+)?$'
 PLATFORM="linux-x64"
+if [[ "$(uname -m)" == aarch64 ]]; then PLATFORM="linux-arm64"; fi
 HEALTH_WAIT_SECONDS=180
 # shellcheck disable=SC1090
 [[ -r "$CONFIG" ]] && . "$CONFIG"

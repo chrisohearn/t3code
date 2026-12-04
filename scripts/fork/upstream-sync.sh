@@ -20,6 +20,12 @@ UPSTREAM_TRACK=${UPSTREAM_TRACK:-stable}
 SOURCE=${T3_FORK_SOURCE:-$HOME/.t3/sources/t3code-ownership-personal-fork-20261110}
 WORKTREES=${T3_FORK_WORKTREES:-$HOME/.t3/worktrees/t3code-ownership-personal-fork-20261110}
 LIVE_DB=${T3_LIVE_DB:-$HOME/.t3/userdata/statev2.sqlite}
+arch=${T3_FORK_ARCH:-x64}
+case "$arch" in
+  x64|arm64) ;;
+  *) echo "unsupported fork release architecture: $arch" >&2; exit 2 ;;
+esac
+export T3_FORK_ARCH="$arch"
 dry_run=${1:-}
 
 for tool in git gh docker python3 curl flock; do
@@ -89,7 +95,7 @@ if [[ -n "$skip_reason" ]]; then
     | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-preview\\.[0-9]{8}\\.[0-9]+$"))
     | . as $release
     | select(any(.assets[]; .name == "SHA256SUMS"))
-    | select(any(.assets[]; .name == ("t3-" + ($release.tag_name | ltrimstr("v")) + "-linux-x64.tar.gz")))
+    | select(any(.assets[]; .name == ("t3-" + ($release.tag_name | ltrimstr("v")) + "-linux-'"$arch"'.tar.gz")))
     | .tag_name' | sort -V | tail -1)
   if [[ -n "$latest_tag" ]]; then
     git -C "$SOURCE" fetch -q origin "refs/tags/$latest_tag:refs/tags/$latest_tag"
@@ -277,7 +283,7 @@ artifacts=$(scripts/fork/build-release.sh "$version" 2>"$logs/build.log" | tail 
 
 # The exact check the launcher runs before switching builds, read-only, on the live database.
 tmp_cli=$(mktemp -d -p "$logs")
-tar -xzf "$artifacts/t3-$version-linux-x64.tar.gz" -C "$tmp_cli"
+tar -xzf "$artifacts/t3-$version-linux-$arch.tar.gz" -C "$tmp_cli"
 cli=$(find "$tmp_cli" -type f -name t3 -perm -u+x | head -1)
 # One status from the preflight's JSON line (the log also holds stderr): `.` or `codexShadowHomes`.
 preflight_status() {

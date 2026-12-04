@@ -9,7 +9,12 @@ set -euo pipefail
 
 version=${1:?version}; artifacts=${2:?artifacts dir}; target=${3:?target commit}; notes=${4:?notes}
 repo_slug=${T3_FORK_REPO:-chrisohearn/t3code}
-archive="t3-$version-linux-x64.tar.gz"
+arch=${T3_FORK_ARCH:-x64}
+case "$arch" in
+  x64|arm64) ;;
+  *) echo "unsupported fork release architecture: $arch" >&2; exit 2 ;;
+esac
+archive="t3-$version-linux-$arch.tar.gz"
 compatibility_note_marker=CODEX_SHADOW_COMPATIBILITY_RELEASE_NOTE_V1
 previous_preview=$(git tag --list 'v*-preview.*' --merged "$target" --sort=-v:refname | head -n 1)
 include_compatibility_note=1
