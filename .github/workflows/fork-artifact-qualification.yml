@@ -53,7 +53,15 @@ jobs:
         run: node scripts/update-release-package-versions.ts "$VERSION"
 
       - name: Build desktop bundle
-        run: vp run build:desktop
+        run: vp run build:desktop:bundle
+
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
 
       - name: Upload shared desktop bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
