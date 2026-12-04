@@ -351,11 +351,31 @@ function iso(value: DateTime.DateTime): string {
   return DateTime.formatIso(DateTime.toUtc(value));
 }
 
+const CheckpointProgress = Schema.Struct({
+  stage: Schema.Int,
+  outcome_resolved: Schema.Boolean,
+  resolved_repositories: Schema.Array(Schema.String),
+  resolved_issues: Schema.Array(Schema.String),
+});
+type CheckpointProgress = typeof CheckpointProgress.Type;
+
+function retainsCheckpointProgress(previous: CheckpointProgress, next: CheckpointProgress) {
+  return (
+    next.stage >= previous.stage &&
+    (!previous.outcome_resolved || next.outcome_resolved) &&
+    previous.resolved_repositories.every((repository) =>
+      next.resolved_repositories.includes(repository),
+    ) &&
+    previous.resolved_issues.every((issue) => next.resolved_issues.includes(issue))
+  );
+}
+
 const decodeCheckpoint = Schema.decodeUnknownOption(
   Schema.Struct({
     completion: Schema.Literals(["complete", "incomplete", "waiting", "failed", "cancelled"]),
     run_id: RunId,
     thread_id: Schema.optional(ThreadId),
+    progress: Schema.optional(CheckpointProgress),
     checkpoint_revision: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   }),
 );
@@ -1116,6 +1136,7 @@ export const layer = Layer.effect(
       }) {
         let run = input.first;
         let checkpointRevision = 0;
+        let progress: CheckpointProgress | undefined;
         for (let attempt = 0; attempt <= MAX_CHECKPOINT_CONTINUATIONS; attempt++) {
           if (!ThreadManagementService.isTerminalRunStatus(run.status)) return null;
           if (run.status !== "completed")
@@ -1140,6 +1161,13 @@ export const layer = Layer.effect(
             )
               return { status: "failed", error: REQUIRED_OUTPUT_IDENTITY } as const;
             const checkpoint = parsed.value;
+            if (
+              progress !== undefined &&
+              (checkpoint.progress === undefined ||
+                !retainsCheckpointProgress(progress, checkpoint.progress))
+            )
+              return { status: "failed", error: REQUIRED_OUTPUT_INCOMPLETE } as const;
+            progress = checkpoint.progress;
             if (checkpoint.completion === "complete")
               return {
                 status: "succeeded",

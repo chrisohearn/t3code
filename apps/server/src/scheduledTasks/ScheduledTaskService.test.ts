@@ -552,6 +552,16 @@ it.effect.each([
     progresses: true,
     heldWarning: false,
   },
+  {
+    name: "rejects a higher revision that replaces resolved repository identities",
+    run: "completed",
+    status: "failed",
+    error: "The run submitted an incomplete checkpoint.",
+    needsOutput: true,
+    progresses: true,
+    replacesIdentity: true,
+    heldWarning: false,
+  },
   // The Jarvis inbox heartbeat failed this way on its first launch and still read as succeeded.
   {
     name: "fails workspace preparation on its first launch",
@@ -717,6 +727,20 @@ it.effect.each([
                             ("progresses" in outcome && input.runId !== "run:continuation:2")
                               ? "incomplete"
                               : "complete",
+                          ...("replacesIdentity" in outcome
+                            ? {
+                                progress: {
+                                  stage: input.runId === "run:continuation:1" ? 2 : 1,
+                                  outcome_resolved: true,
+                                  resolved_repositories: [
+                                    input.runId === "run:continuation:1"
+                                      ? "owner/new"
+                                      : "owner/old",
+                                  ],
+                                  resolved_issues: [],
+                                },
+                              }
+                            : {}),
                           checkpoint_revision:
                             input.runId === "run:continuation:1" && "progresses" in outcome ? 2 : 1,
                         },
@@ -785,11 +809,13 @@ it.effect.each([
       assert.equal(recorded?.runCount, 1);
       assert.equal(
         yield* Ref.get(continuations),
-        "progresses" in outcome
-          ? 2
-          : "needsOutput" in outcome && !("submitsOutput" in outcome) && !("bareRun" in outcome)
-            ? 1
-            : 0,
+        "replacesIdentity" in outcome
+          ? 1
+          : "progresses" in outcome
+            ? 2
+            : "needsOutput" in outcome && !("submitsOutput" in outcome) && !("bareRun" in outcome)
+              ? 1
+              : 0,
       );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
