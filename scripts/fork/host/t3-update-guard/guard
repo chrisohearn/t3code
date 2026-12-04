@@ -81,6 +81,34 @@ hold_updates() {
   [[ -e "$OUTAGE" ]] && touch "$GUARD_STATE/outage-reported"
   return 0
 }
+hold_health_recovery() {
+  local version="$1" reason="$2"
+  printf '%s health-recovery %s %s\n' "$(date -Is)" "$version" "$reason" >"$AUTO_HOLD"
+  log "automatic health-recovery hold: $version $reason"
+  printf '%s %s\n' "$(date -Is)" "automatic health-recovery hold: $version $reason" >>"$REPORTS_DEFERRED"
+  [[ -e "$OUTAGE" ]] && touch "$GUARD_STATE/outage-reported"
+  return 0
+}
+reconcile_health_recovery_hold() {
+  local stamp kind version reason current serving uptime archived
+  [[ -r "$AUTO_HOLD" ]] || return 1
+  read -r stamp kind version reason <"$AUTO_HOLD" || return 1
+  [[ "$kind" == health-recovery && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(preview|nightly)\.[0-9]{8}\.[0-9]+)?$ ]] || return 1
+  manager_ready || return 1
+  current=$(active_version) || return 1
+  [[ "$current" == "$version" ]] || return 1
+  serving=$(service_version) || return 1
+  [[ "$serving" == "$version" ]] || return 1
+  uptime=$(service_uptime) || return 1
+  [[ "$uptime" =~ ^[0-9]+$ ]] && (( uptime >= 60 )) || return 1
+  is_trusted "$version" || return 1
+  is_bad "$version" && return 1
+  archived="$AUTO_HOLD.cleared-recovered-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mv -n -- "$AUTO_HOLD" "$archived" || return 1
+  [[ ! -e "$AUTO_HOLD" && -f "$archived" ]] || return 1
+  log "automatic health-recovery hold cleared: $version serves from $UNIT for ${uptime}s; archived as $(basename "$archived")"
+  return 0
+}
 report_deferred() {
   with_reports_lock _reports_adopt_deferred || log "deferred reports wait for the next flush"
 }
@@ -1854,8 +1882,10 @@ cmd_update() {
   # version / --now calls remain possible, but still require a responsive manager.
   late_canary
   if [[ -z "$target$now_flag" && -f "$AUTO_HOLD" ]]; then
-    echo "Automatic updates held: $(cat "$AUTO_HOLD"). Review before a manual update."
-    return 0
+    if ! reconcile_health_recovery_hold; then
+      echo "Automatic updates held: $(cat "$AUTO_HOLD"). Review before a manual update."
+      return 0
+    fi
   fi
   if ! manager_ready; then
     hold_updates "user service manager unavailable; no service stop or install attempted"
@@ -1877,7 +1907,7 @@ cmd_update() {
     rm -f "$GUARD_STATE/deferred" "$GUARD_STATE/deferred-since"
     # The port can answer from another process; the managed unit itself must be up.
     if [[ "$(service_version)" != "$cur" ]] || ! service_uptime >/dev/null; then
-      hold_updates "selected newest build $cur is not serving from $UNIT; recovery required"
+      hold_health_recovery "$cur" "selected newest build is not serving from $UNIT; recovery required"
       log "update: refusing to report success for an unhealthy selected build"
       return 1
     fi
@@ -1890,7 +1920,7 @@ cmd_update() {
         echo "Already on $cur and serving."
         return 0
       fi
-      hold_updates "selected build $cur is not serving from $UNIT; recovery required"
+      hold_health_recovery "$cur" "selected build is not serving from $UNIT; recovery required"
       return 1
     fi
     exec 9>>"$LOCK"

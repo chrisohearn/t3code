@@ -146,6 +146,7 @@ rm -f "$GUARD_STATE/healthy/1.json" "$GUARD_STATE/bad/2" "$GUARD_STATE/last-roll
 # No real service calls, installs, or network calls below.
 manager_ready() { echo manager >> "$root/calls"; return 0; }
 active_version() { echo 1; }; is_trusted() { return 0; }; latest_release() { echo 1; }
+is_bad() { return 1; }
 service_version() { echo 1; }
 # The host's kernel log and processes must not decide the outcome; the real check is tested below.
 eval "real_kernel_hang_signs () $(declare -f kernel_hang_signs | tail -n +2)"
@@ -156,6 +157,31 @@ cmd_update >/dev/null || fail hold
 [[ ! -e "$root/calls" ]] || fail 'hold contacted manager'
 pass 'automatic hold blocks all service and download activity'
 rm "$AUTO_HOLD"
+
+# A typed health-recovery hold stays closed until the exact held build is serving.
+active_version() { echo 1.0.0; }; latest_release() { echo 1.0.0; }
+printf '%s health-recovery 1.0.0 selected build is not serving\n' "$(date -Is)" >"$AUTO_HOLD"
+service_version() { echo ''; }
+cmd_update >/dev/null || fail 'unresolved recovery hold handling failed'
+[[ -f "$AUTO_HOLD" ]] || fail 'unresolved health-recovery hold was cleared'
+pass 'health-recovery hold remains while the exact build is not serving'
+
+# Once the same trusted, non-bad build has served from the active unit, the timer can archive
+# that recovery hold and continue through the ordinary update path.
+service_version() { echo 1.0.0; }; service_uptime() { echo 100; }
+cmd_update >/dev/null || fail 'resolved recovery hold did not continue through update checks'
+[[ ! -e "$AUTO_HOLD" ]] || fail 'resolved health-recovery hold remained active'
+compgen -G "$AUTO_HOLD.cleared-recovered-*" >/dev/null || fail 'resolved hold was not retained in the archive'
+pass 'resolved health-recovery hold is archived after fresh service proof'
+
+# Untyped holds include operator pauses and other unresolved faults; recovery never clears them.
+printf '%s operator requested pause\n' "$(date -Is)" >"$AUTO_HOLD"
+cmd_update >/dev/null || fail 'manual pause handling failed'
+grep -q 'operator requested pause' "$AUTO_HOLD" || fail 'manual pause was replaced or cleared'
+pass 'automatic reconciliation preserves an explicit manual pause'
+rm "$AUTO_HOLD"
+active_version() { echo 1; }; service_version() { echo 1; }; latest_release() { echo 1; }
+
 manager_ready() { return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'manager failure accepted'
 [[ -f "$AUTO_HOLD" ]] || fail 'missing circuit breaker'
