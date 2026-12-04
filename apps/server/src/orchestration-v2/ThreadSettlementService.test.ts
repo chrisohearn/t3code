@@ -51,6 +51,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
+import { MAX_OVERDUE_ARM_MS } from "./UsageLimitRecoveryWorker.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -515,6 +516,31 @@ function makeThread(id: string, overrides: Partial<SettlementShell> = {}): Settl
   });
 }
 
+function usageLimitedMergedThread(resetAtMs: number): SettlementShell {
+  return makeThread("usage-limited", {
+    status: "failed",
+    latestRunId: RunId.make("run:usage-limited"),
+    latestRunCompletedAt: DateTime.makeUnsafe(resetAtMs - 60 * 60 * 1_000),
+    lastErrorClass: "usage_limit",
+    usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(resetAtMs)),
+    pullRequests: [
+      {
+        ...persistedLink("open", DateTime.makeUnsafe("2026-08-20T00:00:00.000Z")),
+        snapshot: {
+          state: "merged",
+          title: "Pull request",
+          headBranch: "feature",
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: NOW,
+          syncedAt: NOW,
+          mergedAt: NOW,
+        },
+      },
+    ],
+  });
+}
+
 type SettlementSnapshot = Omit<OrchestrationV2ShellSnapshot, "threads"> & {
   readonly threads: ReadonlyArray<SettlementShell>;
 };
@@ -708,6 +734,12 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
                 (thread) => readOptions?.includeArchived === true || thread.archivedAt === null,
               )
               .map((thread) => ({ ...thread, pullRequests: thread.pullRequests ?? [] })),
+          ),
+        ),
+      getThreadShell: (threadId) =>
+        Ref.get(snapshots).pipe(
+          Effect.map(
+            (snapshot) => snapshot.threads.find((thread) => thread.id === threadId) ?? null,
           ),
         ),
       ...options.projections,
@@ -970,6 +1002,65 @@ describe("ThreadSettlementServiceV2 worker", () => {
         expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
           thread.id,
         ]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect.each([
+    { reset: "a future reset", resetAfterNowMs: 60 * 60 * 1_000, settlesAfterAMinute: false },
+    {
+      reset: "a reset at the end of its arming window",
+      resetAfterNowMs: 30_000 - MAX_OVERDUE_ARM_MS,
+      settlesAfterAMinute: true,
+    },
+  ])(
+    "keeps a merged thread limit recovery will resume, with $reset",
+    ({ resetAfterNowMs, settlesAfterAMinute }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = usageLimitedMergedThread(Date.parse(NOW) + resetAfterNowMs);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoSettleAfterDays: null,
+            autoResumeLimitedThreads: true,
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+          yield* TestClock.adjust("1 minute");
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+            settlesAfterAMinute ? [thread.id] : [],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+  );
+
+  it.effect("settles a merged usage-limited thread when limit recovery will not resume it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = usageLimitedMergedThread(Date.parse(NOW) + 60 * 60 * 1_000);
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([thread]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoSettleAfterDays: null,
+          autoResumeLimitedThreads: false,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        assert.deepStrictEqual(
+          (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+          [thread.id],
+        );
       }).pipe(Effect.provide(fixture.layer));
     }),
   );

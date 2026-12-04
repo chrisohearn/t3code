@@ -46,6 +46,7 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isSnoozed } from "./SnoozeState.ts";
+import { MAX_OVERDUE_ARM_MS } from "./UsageLimitRecoveryWorker.ts";
 
 export { isSnoozed };
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
@@ -200,6 +201,43 @@ export function isAutoSettlementCandidate(
   return !isSnoozed(thread, nowMs);
 }
 
+/** Limit recovery skips settled threads, so settling one it would resume strands the thread. */
+function limitRecoveryHoldsSettlement(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    | "status"
+    | "lastErrorClass"
+    | "latestRunId"
+    | "latestRunCompletedAt"
+    | "updatedAt"
+    | "usageLimitResetAt"
+    | "limitRecovery"
+  >,
+  autoResumeLimitedThreads: boolean,
+  nowMs: number,
+): boolean {
+  if (
+    thread.status !== "failed" ||
+    thread.lastErrorClass !== "usage_limit" ||
+    thread.latestRunId === null ||
+    thread.usageLimitResetAt == null
+  ) {
+    return false;
+  }
+  const resetMs = Date.parse(thread.usageLimitResetAt);
+  if (
+    !Number.isFinite(resetMs) ||
+    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) ||
+    nowMs - resetMs > MAX_OVERDUE_ARM_MS
+  ) {
+    return false;
+  }
+  const recovery = thread.limitRecovery;
+  return recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt
+    ? recovery.autoResume
+    : autoResumeLimitedThreads;
+}
+
 export function resolveAutoSettlementAt(input: {
   readonly thread: ProjectionStore.ProjectionSettlementCandidate;
   readonly pullRequest: SettlementPullRequest | null;
@@ -333,6 +371,19 @@ export const make = Effect.gen(function* () {
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
+  // The settlement candidate carries no failure class, so read the thread shell before settling.
+  const limitRecoveryPending = Effect.fn("ThreadSettlementServiceV2.limitRecoveryPending")(
+    function* (threadId: ThreadId) {
+      const current = yield* projections.getThreadShell(threadId);
+      if (current === null) return false;
+      const { autoResumeLimitedThreads } = yield* settingsService.getSettings;
+      return limitRecoveryHoldsSettlement(
+        current,
+        autoResumeLimitedThreads,
+        DateTime.toEpochMillis(yield* DateTime.now),
+      );
+    },
+  );
 
   const sweep = Effect.fn("ThreadSettlementServiceV2.sweep")(function* (
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
@@ -362,6 +413,7 @@ export const make = Effect.gen(function* () {
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (isDelegatedAppThread(thread)) {
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+          if (yield* limitRecoveryPending(thread.id)) return null;
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.
@@ -391,6 +443,7 @@ export const make = Effect.gen(function* () {
         if (settledAt === null) return thread;
         // A terminal still running a program keeps its thread open; a later sweep settles it.
         if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+        if (yield* limitRecoveryPending(thread.id)) return null;
         const uuid = yield* random.uuidV4();
         yield* orchestrator.dispatch({
           type: "thread.auto-settle",
