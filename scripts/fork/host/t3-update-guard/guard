@@ -1716,32 +1716,88 @@ snapshot_update_receipt_finalize() {
   write_snapshot_receipt "$receipt" "$updated"
 }
 
+snapshot_arguments() {
+  if [[ $# == 2 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ && \
+    "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]] && (( ${#1} + ${#2} + 10 <= 128 )); then
+    return 0
+  fi
+  echo "snapshot: expected operation ID and point with a combined label of at most 128 bytes" >&2
+  return 2
+}
+
+SNAPSHOT_QUEUE="$GUARD_STATE/queued-snapshot.json"
+
+snapshot_hold_identity() {
+  [[ -f "$AUTO_HOLD" && ! -L "$AUTO_HOLD" ]] || return 1
+  local identity digest
+  identity=$(stat -c '%d:%i:%s:%y:%z' -- "$AUTO_HOLD") || return 1
+  digest=$(sha256sum <"$AUTO_HOLD") || return 1
+  printf '%s:%s' "$identity" "${digest%% *}"
+}
+
+cmd_queue_snapshot() (
+  snapshot_arguments "$@" || exit 2
+  local operation="$1" point="$2" hold request
+  exec 9>>"$LOCK"
+  flock -n 9 || { echo "Another service change holds $LOCK." >&2; exit 1; }
+  if [[ -e "$SNAPSHOT_QUEUE" || -L "$SNAPSHOT_QUEUE" ]]; then
+    [[ -f "$SNAPSHOT_QUEUE" && ! -L "$SNAPSHOT_QUEUE" ]] || exit 1
+    jq -e --arg operation "$operation" --arg point "$point" \
+      'select(.operationId == $operation and .snapshotPoint == $point)' "$SNAPSHOT_QUEUE" ||
+      { echo "snapshot: another request occupies the queue" >&2; exit 1; }
+    exit 0
+  fi
+  hold_lock || exit 1
+  hold=$(snapshot_hold_identity) || { echo "snapshot: queue requires a current automatic-updates hold" >&2; exit 1; }
+  request=$(jq -cn --arg operation "$operation" --arg point "$point" --arg hold "$hold" \
+    '{operationId:$operation,snapshotPoint:$point,holdIdentity:$hold}') || exit 1
+  write_snapshot_receipt "$SNAPSHOT_QUEUE" "$request" || exit 1
+  cat "$SNAPSHOT_QUEUE"
+)
+
+run_queued_snapshot() (
+  local operation point receipt status="" hold
+  exec 9>>"$LOCK"
+  flock -n 9 || { echo "snapshot: deferred while another service change holds the lock"; exit 0; }
+  [[ -e "$SNAPSHOT_QUEUE" || -L "$SNAPSHOT_QUEUE" ]] || exit 0
+  [[ -f "$SNAPSHOT_QUEUE" && ! -L "$SNAPSHOT_QUEUE" ]] || exit 1
+  operation=$(jq -er '.operationId | strings' "$SNAPSHOT_QUEUE") || exit 1
+  point=$(jq -er '.snapshotPoint | strings' "$SNAPSHOT_QUEUE") || exit 1
+  local QUEUED_SNAPSHOT_HOLD
+  QUEUED_SNAPSHOT_HOLD=$(jq -er '.holdIdentity | strings | select(length > 0)' "$SNAPSHOT_QUEUE") || exit 1
+  snapshot_arguments "$operation" "$point" || exit 1
+  receipt="$GUARD_STATE/snapshot-receipts/$operation.json"
+  if [[ -e "$receipt" ]]; then
+    snapshot_receipt_matches "$receipt" "$operation" "$point" || exit 1
+    status=$(jq -er '.status' "$receipt") || exit 1
+  fi
+  if [[ -z "$status" || "$status" == prepared ]]; then
+    hold=$(snapshot_hold_identity) || hold=""
+    if [[ "$hold" != "$QUEUED_SNAPSHOT_HOLD" ]]; then
+      echo "snapshot: queued request invalidated by a changed or cleared hold"
+      rm -- "$SNAPSHOT_QUEUE" </dev/null && snapshot_fsync "$GUARD_STATE"
+      exit $?
+    fi
+  fi
+  cmd_snapshot "$operation" "$point" || exit $?
+  rm -- "$SNAPSHOT_QUEUE" </dev/null && snapshot_fsync "$GUARD_STATE"
+)
+
 cmd_snapshot_impl() {
-  local operation="" point="" label label_length receipt_dir receipt status version identity
+  local operation="" point="" label receipt_dir receipt status version identity
   local stopped_invocation stopped_pid stopped_listener_pid listener_pid identity_listener_pid
   local first_activity second_activity snapshot identity_after
-  local files generation hang state restart_invocation json
+  local files generation hang state restart_invocation json stop_result=0
 
-  if [[ $# != 2 ]]; then
-    echo "usage: t3-service-update snapshot <operation-id> <snapshot-point>" >&2
-    return 2
-  fi
+  snapshot_arguments "$@" || return 2
   operation=$1
   point=$2
-  [[ "$operation" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ && \
-    "$point" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]] || {
-    echo "usage: t3-service-update snapshot <operation-id> <snapshot-point>" >&2
-    return 2
-  }
   label="snapshot-$operation-$point"
-  label_length=$(printf '%s' "$label" | wc -c)
-  (( label_length <= 128 )) || {
-    echo "snapshot: combined operation and point label exceeds the snapshot filename limit" >&2
-    return 2
-  }
   manager_ready || { echo "snapshot: user service manager unavailable" >&2; return 1; }
-  exec 9>>"$LOCK"
-  flock -n 9 || { echo "Another service change holds $LOCK." >&2; return 1; }
+  if [[ -z "${QUEUED_SNAPSHOT_HOLD:-}" ]]; then
+    exec 9>>"$LOCK"
+    flock -n 9 || { echo "Another service change holds $LOCK." >&2; return 1; }
+  fi
   receipt_dir="$GUARD_STATE/snapshot-receipts"
   mkdir -p "$receipt_dir" && chmod 700 "$receipt_dir" || return 1
   snapshot_fsync "$receipt_dir" "$GUARD_STATE" || return 1
@@ -1873,14 +1929,25 @@ cmd_snapshot_impl() {
     }
     # This write-ahead state is fsynced before systemd receives the stop request. A retry can
     # recover from an inactive unit, but it will never send a second stop for this operation ID.
+    if [[ -n "${QUEUED_SNAPSHOT_HOLD:-}" ]]; then
+      hold_lock || return 1
+      if [[ "$(snapshot_hold_identity)" != "$QUEUED_SNAPSHOT_HOLD" ]]; then
+        hold_unlock
+        echo "snapshot: hold changed before stop; no stop requested" >&2
+        return 1
+      fi
+    fi
     snapshot_receipt_set_status "$receipt" stop_requested || {
+      [[ -z "${QUEUED_SNAPSHOT_HOLD:-}" ]] || hold_unlock
       echo "snapshot: could not durably record stop intent; service was not stopped" >&2
       return 1
     }
     status=stop_requested
     SNAPSHOT_STOP_REQUESTED=1
     log "snapshot: operation=$operation point=$point stopping $UNIT on $version after fresh idle census"
-    if ! svc stop --no-block "$UNIT"; then
+    svc stop --no-block "$UNIT" || stop_result=$?
+    [[ -z "${QUEUED_SNAPSHOT_HOLD:-}" ]] || hold_unlock
+    if (( stop_result != 0 )); then
       state=$(unit_property ActiveState) || state="unknown"
       if [[ "$state" == inactive || "$state" == failed ]]; then
         outage_begin "snapshot operation $operation"
@@ -2019,6 +2086,10 @@ cmd_update() {
     esac
     shift
   done
+  if [[ -z "$target$now_flag" && ( -e "$SNAPSHOT_QUEUE" || -L "$SNAPSHOT_QUEUE" ) ]]; then
+    run_queued_snapshot
+    return $?
+  fi
   # Keep a failed update from repeatedly disrupting a recovered server. Explicit manual
   # version / --now calls remain possible, but still require a responsive manager.
   late_canary
@@ -2366,6 +2437,9 @@ cmd_status() {
   local v f
   v=$(active_version)
   [[ -f "$AUTO_HOLD" ]] && echo "HOLD:     automatic updates held: $(cat "$AUTO_HOLD") (lift with: t3-service-update resume)"
+  if [[ -f "$SNAPSHOT_QUEUE" && ! -L "$SNAPSHOT_QUEUE" ]]; then
+    jq -r '"queued snapshot: \(.operationId) / \(.snapshotPoint)"' "$SNAPSHOT_QUEUE"
+  fi
   echo "active:   $v (serving: $(service_version || true))"
   echo "latest:   $(latest_release || true)"
   echo "trusted repos: $TRUSTED_REPOS"
@@ -2388,8 +2462,9 @@ case "${1:-}" in
   update) shift; cmd_update "$@"; rc=$?; exec 9>&-; report_deferred; flush_reports; exit $rc ;;
   flush) flush_reports ;;
   status) cmd_status ;;
+  queue-snapshot) shift; cmd_queue_snapshot "$@" ;;
   snapshot) shift; cmd_snapshot "$@"; rc=$?; exec 9>&-; report_deferred; flush_reports; exit $rc ;;
   resume) cmd_resume ;;
   trust) trust "${2:?version}" ;;
-  *) echo "usage: guard {launch|prove|prove-later|rollback|update [--now] [version]|snapshot <operation-id> <snapshot-point>|status|resume|trust <version>|flush}" >&2; exit 2 ;;
+  *) echo "usage: guard {launch|prove|prove-later|rollback|update [--now] [version]|snapshot <operation-id> <snapshot-point>|queue-snapshot <operation-id> <snapshot-point>|status|resume|trust <version>|flush}" >&2; exit 2 ;;
 esac
