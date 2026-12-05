@@ -1801,6 +1801,19 @@ describe("Working section beta", () => {
     const pending = layout({ ...waiting, hasPendingUserInput: true });
     expect(pending.snoozedCount).toBe(0);
     expect(pending.items).toHaveLength(1);
+    expect(layout({ ...waiting, pendingGuestMessageCount: 1 }).snoozedCount).toBe(0);
+    const expired = build({
+      threads: [{ ...waiting, snoozedUntil: "2026-06-01T23:59:00.000Z" }],
+      snoozedShelfExpanded: true,
+    });
+    const row = buildThreadListV2ListItems({
+      ...expired,
+      pendingTasks: [],
+      workingShelfExpanded: false,
+      snoozedShelfExpanded: true,
+      snoozeLabelNow: NOW,
+    }).find((item) => item.type === "v2-thread");
+    expect(row?.snoozeWakeLabelText).toBe(watch.url);
     expect(
       layout({ ...waiting, pullRequests: [{ ...watch, watch: undefined }] }).snoozedCount,
     ).toBe(0);
@@ -1837,6 +1850,7 @@ describe("Working section beta", () => {
     expect(layout(failed).snoozedCount).toBe(1);
     expect(layout({ ...failed, limitRecovery: null }).snoozedCount).toBe(0);
     expect(layout({ ...failed, hasPendingUserInput: true }).snoozedCount).toBe(0);
+    expect(layout({ ...failed, hasActionableProposedPlan: true }).snoozedCount).toBe(0);
   });
 
   it("folds unpinned working threads into a collapsed shelf", () => {

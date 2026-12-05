@@ -25,16 +25,26 @@ export function isThreadWorking(thread: WorkingThreadInput): boolean {
   return (runtime.activityStartedAt ?? activeRun?.startedAt) != null;
 }
 
-export function inboxMergeWake(
-  thread: WorkingThreadInput &
-    Partial<Pick<EnvironmentThreadShell, "pullRequests" | "settledOverride" | "pinnedAt">>,
-) {
-  if (
-    isThreadWorking(thread) ||
+type InboxAttentionInput = WorkingThreadInput &
+  Partial<Pick<EnvironmentThreadShell, "pendingGuestMessageCount">>;
+
+function hasInboxAttention(thread: InboxAttentionInput): boolean {
+  return (
     thread.hasPendingApprovals ||
     thread.hasPendingUserInput ||
     thread.pendingSubagentRequest != null ||
     thread.hasActionableProposedPlan ||
+    (thread.pendingGuestMessageCount ?? 0) > 0
+  );
+}
+
+export function inboxMergeWake(
+  thread: InboxAttentionInput &
+    Partial<Pick<EnvironmentThreadShell, "pullRequests" | "settledOverride" | "pinnedAt">>,
+) {
+  if (
+    isThreadWorking(thread) ||
+    hasInboxAttention(thread) ||
     thread.pinnedAt != null ||
     thread.settledOverride === "settled"
   )
@@ -55,10 +65,7 @@ function hasArmedRecoveryWake(thread: InboxSnoozeInput, now: string): boolean {
     recovery?.autoResume !== true ||
     thread.archivedAt != null ||
     thread.settledOverride === "settled" ||
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.pendingSubagentRequest != null ||
-    (thread.pendingGuestMessageCount ?? 0) > 0 ||
+    hasInboxAttention(thread) ||
     thread.runtime?.activeRunId != null ||
     thread.runtime?.lastErrorClass !== "usage_limit" ||
     run?.status !== "failed" ||
