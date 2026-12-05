@@ -2147,6 +2147,21 @@ describe("composerDraftStore sticky composer settings", () => {
     );
   });
 
+  it("clears sticky effort when the explicit pick contains only Ultracode", () => {
+    const store = useComposerDraftStore.getState();
+
+    store.setStickyModelSelection(
+      modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6", { effort: "high" }),
+    );
+    store.setStickyModelSelection(
+      modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6", { ultracode: true }),
+    );
+
+    expect(
+      useComposerDraftStore.getState().stickyModelSelectionByProvider[CLAUDE_AGENT_INSTANCE],
+    ).toEqual(modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6"));
+  });
+
   it("keeps Ultracode on the draft it was chosen in but never seeds it into new drafts", () => {
     const store = useComposerDraftStore.getState();
     const chosenId = ThreadId.make("thread-ultracode-chosen");
