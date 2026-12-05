@@ -174,6 +174,22 @@ cmd_update >/dev/null || fail 'resolved recovery hold did not continue through u
 compgen -G "$AUTO_HOLD.cleared-recovered-*" >/dev/null || fail 'resolved hold was not retained in the archive'
 pass 'resolved health-recovery hold is archived after fresh service proof'
 
+# A replacement hold written while health is being probed belongs to the new fault/operator.
+# Reconciliation must not archive it based on the identity it read before those probes.
+printf '%s health-recovery 1.0.0 selected build is not serving\n' "$(date -Is)" >"$AUTO_HOLD"
+archives_before=$(find "$(dirname "$AUTO_HOLD")" -maxdepth 1 -name 'automatic-updates-held.cleared-recovered-*' | wc -l)
+service_version() {
+  hold_updates 'operator requested pause during health probe'
+  echo 1.0.0
+}
+cmd_update >/dev/null || fail 'replacement hold handling failed'
+grep -q 'operator requested pause during health probe' "$AUTO_HOLD" || fail 'replacement hold was archived or overwritten'
+archives_after=$(find "$(dirname "$AUTO_HOLD")" -maxdepth 1 -name 'automatic-updates-held.cleared-recovered-*' | wc -l)
+[[ "$archives_after" == "$archives_before" ]] || fail 'replacement hold was archived as recovered'
+pass 'health-recovery reconciliation preserves a replacement hold written during probes'
+rm "$AUTO_HOLD"
+service_version() { echo 1.0.0; }
+
 # Untyped holds include operator pauses and other unresolved faults; recovery never clears them.
 printf '%s operator requested pause\n' "$(date -Is)" >"$AUTO_HOLD"
 cmd_update >/dev/null || fail 'manual pause handling failed'
@@ -202,6 +218,7 @@ cmd_update >/dev/null || fail healthy
 pass 'healthy latest is a successful no-op'
 latest_release() { echo 2; }; is_bad() { return 1; }; is_healthy() { return 0; }
 release_binary_sha() { echo 1234; }
+mkdir -p "$(dirname "$DB")"; : >"$DB"
 svc() { echo "$*" >> "$root/svc"; return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'failed stop accepted'
 [[ "$(head -1 "$root/svc")" == 'stop --no-block t3code.service' ]] || fail 'unexpected service calls'
@@ -494,7 +511,9 @@ exec 9>&-
   service_uptime() { echo 100; }
   installed() { return 0; }
   wait_inactive() { return 0; }
-  snapshot_db() { echo "$root/snap"; }
+  mkdir -p "$T3HOME/userdata" "$root/snap"
+  printf 'update source fixture\n' >"$T3HOME/userdata/statev2.sqlite"
+  snapshot_db() { printf 'update snapshot fixture\n' >"$root/snap/statev2.sqlite"; echo "$root/snap"; }
   binary_of() { echo "$root/versions/$1/t3"; }
   svc() {
     echo "$*" >>"$root/redirect-svc"
@@ -545,6 +564,63 @@ eval "$real_systemctl"; eval "$real_svc"; eval "$real_snapshot_db"; eval "$real_
 eval "$real_restore_db"; eval "$real_restart_on"; eval "$real_notify"; eval "$real_report"
 eval "$real_wait_for_continuations"; eval "$real_recovery_summary"; eval "$real_last_fatal"
 eval "$real_binary_for_shadow_rollback"
+source <(sed -n '/^snapshot_db() {/,/^}/p' "$root/functions")
+(
+  T3HOME="$root/snapshot-fixture"
+  mkdir -p "$T3HOME/userdata" "$root/failing-copy-bin"
+  SNAPSHOTS="$T3HOME/runtime/guard-db-snapshots"
+  printf 'snapshot source fixture\n' >"$T3HOME/userdata/statev2.sqlite"
+  DB="$T3HOME/userdata/statev2.sqlite"
+  cat >"$root/failing-copy-bin/cp" <<'EOF'
+#!/bin/bash
+exit 42
+EOF
+  chmod +x "$root/failing-copy-bin/cp"
+  PATH="$root/failing-copy-bin:$PATH"
+  if snapshot_preflight_reflink >/dev/null 2>&1; then exit 1; fi
+  [[ -z "$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -name '.reflink-preflight.*' -print -quit)" ]] || exit 1
+  if snapshot_db diagnostic-copy >/dev/null 2>"$root/snapshot-copy-failure.log"; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-copy' -print -quit)
+  [[ -n "$diagnostic_dir" && -f "$diagnostic_dir/snapshot-copy-failure.json" ]] || { find "$SNAPSHOTS" -maxdepth 2 -ls >&2; cat "$root/snapshot-copy-failure.log" >&2; exit 1; }
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == copy && \
+     "$(jq -r '.basename' "$diagnostic_dir/snapshot-copy-failure.json")" == statev2.sqlite && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 42 && \
+     "$(jq -r '.sourceIdentity.sizeBytes' "$diagnostic_dir/snapshot-copy-failure.json")" == "$(stat -c %s "$T3HOME/userdata/statev2.sqlite")" ]] || exit 1
+  grep -q 'exit 42' "$root/snapshot-copy-failure.log" || exit 1
+  cat >"$root/failing-copy-bin/cmp" <<'EOF'
+#!/bin/bash
+exit "${CMP_EXIT:-1}"
+EOF
+  cat >"$root/failing-copy-bin/cp" <<'EOF'
+#!/bin/bash
+exec /usr/bin/cp "$@"
+EOF
+  snapshot_db diagnostic-copy-retry retain-all "$diagnostic_dir" skip-compare >/dev/null || exit 1
+  failure_archive=$(find "$GUARD_STATE/snapshot-receipts" -mindepth 1 -maxdepth 1 -type f -name 'copy-failure-*.json' -print -quit)
+  [[ -n "$failure_archive" && "$(jq -r '.exitCode' "$failure_archive")" == 42 ]] || exit 1
+  chmod +x "$root/failing-copy-bin/cmp"
+  PATH="${PATH#"$root/failing-copy-bin:"}"
+  PATH="$root/failing-copy-bin:$PATH"
+  if CMP_EXIT=1 snapshot_db diagnostic-compare-different >/dev/null 2>&1; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-compare-different' -print -quit)
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == compare-different && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 1 ]] || exit 1
+  if CMP_EXIT=2 snapshot_db diagnostic-compare-io >/dev/null 2>&1; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-compare-io' -print -quit)
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == compare-io && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 2 ]] || exit 1
+  snapshot=$(snapshot_db ordinary-update retain-all "" skip-compare) || exit 1
+  mkdir -p "$root/snapshot-receipts" && chmod 700 "$root/snapshot-receipts"
+  receipt="$root/snapshot-receipts/update-fixture.json"
+  snapshot_update_receipt_create "$receipt" "$snapshot" 2.0.0 || exit 1
+  [[ "$(jq -r '.status' "$receipt")" == copied && \
+     "$(jq -r '.files[0].snapshotIdentity.sizeBytes' "$receipt")" == "$(stat -c %s "$snapshot/statev2.sqlite")" ]] || exit 1
+  snapshot_update_receipt_finalize "$receipt" "$snapshot" 2.0.0 2026-12-05T01:00:00.000Z || exit 1
+  [[ "$(jq -r '.status' "$receipt")" == captured && \
+     "$(jq -r '.verifiedAfterRestart.servingVersion' "$receipt")" == 2.0.0 && \
+     "$(jq -r '.files[0].sha256 | length' "$receipt")" == 64 ]] || exit 1
+) || fail 'snapshot copy failure did not retain a stage-specific receipt and source identity'
+pass 'snapshot failures retain typed stage receipts; ordinary capture fsyncs a copy receipt then hashes after restart'
 rm -f "$root/shadow-rollback-svc" "$root/shadow-rollback-cli" "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 rm -f "$GUARD_STATE/rejected/2"
 active_version() { echo 1; }; latest_release() { echo 1; }; service_version() { echo 1; }
