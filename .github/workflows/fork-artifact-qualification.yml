@@ -10,6 +10,10 @@ on:
         description: Exact preview release tag whose source will be qualified
         required: true
         type: string
+      expected_source_sha:
+        description: Full expected commit SHA for the immutable source tag
+        required: true
+        type: string
 
 permissions:
   actions: read
@@ -28,7 +32,14 @@ jobs:
       source_tag: ${{ steps.version.outputs.tag }}
       source_sha: ${{ steps.version.outputs.sha }}
       source_tree: ${{ steps.version.outputs.tree }}
-      workflow_blob: ${{ steps.version.outputs.workflow_blob }}
+      source_ci_blob: ${{ steps.version.outputs.source_ci_blob }}
+      caller_workflow_ref: ${{ steps.version.outputs.caller_workflow_ref }}
+      caller_workflow_sha: ${{ steps.version.outputs.caller_workflow_sha }}
+      caller_workflow_blob: ${{ steps.version.outputs.caller_workflow_blob }}
+      reusable_workflow_path: ${{ steps.version.outputs.reusable_workflow_path }}
+      reusable_workflow_ref: ${{ steps.version.outputs.reusable_workflow_ref }}
+      reusable_workflow_sha: ${{ steps.version.outputs.reusable_workflow_sha }}
+      reusable_workflow_blob: ${{ steps.version.outputs.reusable_workflow_blob }}
     steps:
       - name: Checkout workflow ref and tags
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -39,16 +50,34 @@ jobs:
         shell: bash
         env:
           TAG: ${{ inputs.source_tag || github.ref_name }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha || github.sha }}
+          CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          CALLER_WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]{8}\.[0-9]+)$ ]]
           version=${BASH_REMATCH[1]}
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           git show-ref --verify --quiet "refs/tags/$TAG"
           source_sha=$(git rev-parse "$TAG^{commit}")
+          [[ "$source_sha" == "$EXPECTED_SOURCE_SHA" ]] || {
+            echo "Source tag $TAG resolves to $source_sha, expected $EXPECTED_SOURCE_SHA" >&2
+            exit 1
+          }
           source_tree=$(git rev-parse "$source_sha^{tree}")
-          workflow_blob=$(git rev-parse "$source_sha:.github/workflows/ci.yml")
-          printf 'value=%s\ntag=%s\nsha=%s\ntree=%s\nworkflow_blob=%s\n' \
-            "$version" "$TAG" "$source_sha" "$source_tree" "$workflow_blob" >> "$GITHUB_OUTPUT"
+          source_ci_blob=$(git rev-parse "$source_sha:.github/workflows/ci.yml")
+          caller_workflow_blob=$(git rev-parse "$CALLER_WORKFLOW_SHA:.github/workflows/fork-artifact-qualification.yml")
+          reusable_workflow_path=.github/workflows/release-desktop.yml
+          reusable_workflow_ref="$CALLER_WORKFLOW_SHA:$reusable_workflow_path"
+          reusable_workflow_blob=$(git rev-parse "$CALLER_WORKFLOW_SHA:$reusable_workflow_path")
+          {
+            printf 'value=%s\ntag=%s\nsha=%s\ntree=%s\nsource_ci_blob=%s\n' \
+              "$version" "$TAG" "$source_sha" "$source_tree" "$source_ci_blob"
+            printf 'caller_workflow_ref=%s\ncaller_workflow_sha=%s\ncaller_workflow_blob=%s\n' \
+              "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$caller_workflow_blob"
+            printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
+              "$reusable_workflow_path" "$reusable_workflow_ref" "$CALLER_WORKFLOW_SHA" "$reusable_workflow_blob"
+          } >> "$GITHUB_OUTPUT"
 
   bundle:
     name: Build shared desktop bundle
@@ -136,7 +165,15 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           SOURCE_TREE: ${{ needs.prepare.outputs.source_tree }}
-          WORKFLOW_BLOB: ${{ needs.prepare.outputs.workflow_blob }}
+          SOURCE_TAG: ${{ needs.prepare.outputs.source_tag }}
+          SOURCE_CI_BLOB: ${{ needs.prepare.outputs.source_ci_blob }}
+          CALLER_WORKFLOW_REF: ${{ needs.prepare.outputs.caller_workflow_ref }}
+          CALLER_WORKFLOW_SHA: ${{ needs.prepare.outputs.caller_workflow_sha }}
+          CALLER_WORKFLOW_BLOB: ${{ needs.prepare.outputs.caller_workflow_blob }}
+          REUSABLE_WORKFLOW_PATH: ${{ needs.prepare.outputs.reusable_workflow_path }}
+          REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
+          REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
+          REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-arm64"
@@ -145,8 +182,12 @@ jobs:
           apps/server/dist-exe/t3 --version
           node scripts/build-cli-archive.ts --platform linux --arch arm64 --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
           node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$VERSION-linux-arm64.tar.gz" --expect-version "$VERSION"
-          printf 'version=%s\nsource_commit=%s\nsource_tree=%s\nworkflow_blob=%s\n' \
-            "$VERSION" "$SOURCE_SHA" "$SOURCE_TREE" "$WORKFLOW_BLOB" > release-cli/build-info.txt
+          printf 'version=%s\nsource_tag=%s\nsource_commit=%s\nsource_tree=%s\nsource_ci_blob=%s\n' \
+            "$VERSION" "$SOURCE_TAG" "$SOURCE_SHA" "$SOURCE_TREE" "$SOURCE_CI_BLOB" > release-cli/build-info.txt
+          printf 'caller_workflow_ref=%s\ncaller_workflow_sha=%s\ncaller_workflow_blob=%s\n' \
+            "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$CALLER_WORKFLOW_BLOB" >> release-cli/build-info.txt
+          printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
+            "$REUSABLE_WORKFLOW_PATH" "$REUSABLE_WORKFLOW_REF" "$REUSABLE_WORKFLOW_SHA" "$REUSABLE_WORKFLOW_BLOB" >> release-cli/build-info.txt
           (cd release-cli && sha256sum "t3-$VERSION-linux-arm64.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Upload native ARM64 archive and checksum
@@ -204,9 +245,59 @@ jobs:
       relay_client_tracing: false
       verify_runner: windows-2025
 
+  linux_x64_identity:
+    name: Record Linux x64 artifact identities
+    needs: [prepare, linux_x64_desktop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download exact-run Linux x64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-linux-x64"
+          path: artifacts
+          merge-multiple: false
+
+      - name: Record Linux x64 artifacts and workflow provenance
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_TAG: ${{ needs.prepare.outputs.source_tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_TREE: ${{ needs.prepare.outputs.source_tree }}
+          SOURCE_CI_BLOB: ${{ needs.prepare.outputs.source_ci_blob }}
+          CALLER_WORKFLOW_REF: ${{ needs.prepare.outputs.caller_workflow_ref }}
+          CALLER_WORKFLOW_SHA: ${{ needs.prepare.outputs.caller_workflow_sha }}
+          CALLER_WORKFLOW_BLOB: ${{ needs.prepare.outputs.caller_workflow_blob }}
+          REUSABLE_WORKFLOW_PATH: ${{ needs.prepare.outputs.reusable_workflow_path }}
+          REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
+          REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
+          REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
+        run: |
+          set -euo pipefail
+          mkdir -p qualification
+          {
+            printf 'version=%s\nsource_tag=%s\nsource_commit=%s\nsource_tree=%s\nsource_ci_blob=%s\n' \
+              "$VERSION" "$SOURCE_TAG" "$SOURCE_SHA" "$SOURCE_TREE" "$SOURCE_CI_BLOB"
+            printf 'caller_workflow_ref=%s\ncaller_workflow_sha=%s\ncaller_workflow_blob=%s\n' \
+              "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$CALLER_WORKFLOW_BLOB"
+            printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
+              "$REUSABLE_WORKFLOW_PATH" "$REUSABLE_WORKFLOW_REF" "$REUSABLE_WORKFLOW_SHA" "$REUSABLE_WORKFLOW_BLOB"
+            find artifacts -type f -print0 | sort -z | while IFS= read -r -d '' file; do
+              printf 'artifact=%s sha256=%s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)"
+            done
+          } > qualification/qualification.txt
+
+      - name: Upload Linux x64 qualification identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-linux-x64-qualification
+          path: qualification/qualification.txt
+          if-no-files-found: error
+
   windows_installer_identity:
     name: Record Windows installer identity and signature
-    needs: [prepare, windows_x64_desktop]
+    needs: [prepare, windows_x64_desktop, linux_x64_identity]
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -220,7 +311,17 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_TAG: ${{ needs.prepare.outputs.source_tag }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_TREE: ${{ needs.prepare.outputs.source_tree }}
+          SOURCE_CI_BLOB: ${{ needs.prepare.outputs.source_ci_blob }}
+          CALLER_WORKFLOW_REF: ${{ needs.prepare.outputs.caller_workflow_ref }}
+          CALLER_WORKFLOW_SHA: ${{ needs.prepare.outputs.caller_workflow_sha }}
+          CALLER_WORKFLOW_BLOB: ${{ needs.prepare.outputs.caller_workflow_blob }}
+          REUSABLE_WORKFLOW_PATH: ${{ needs.prepare.outputs.reusable_workflow_path }}
+          REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
+          REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
+          REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Get-ChildItem installer -Filter '*.exe' | Select-Object -First 1
@@ -237,7 +338,17 @@ jobs:
             "signature_status=$($signature.Status)"
             "signer=$($signature.SignerCertificate.Subject)"
             "sha256=$((Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+            "source_tag=$env:SOURCE_TAG"
             "source_commit=$env:SOURCE_SHA"
+            "source_tree=$env:SOURCE_TREE"
+            "source_ci_blob=$env:SOURCE_CI_BLOB"
+            "caller_workflow_ref=$env:CALLER_WORKFLOW_REF"
+            "caller_workflow_sha=$env:CALLER_WORKFLOW_SHA"
+            "caller_workflow_blob=$env:CALLER_WORKFLOW_BLOB"
+            "reusable_workflow_path=$env:REUSABLE_WORKFLOW_PATH"
+            "reusable_workflow_ref=$env:REUSABLE_WORKFLOW_REF"
+            "reusable_workflow_sha=$env:REUSABLE_WORKFLOW_SHA"
+            "reusable_workflow_blob=$env:REUSABLE_WORKFLOW_BLOB"
           ) | Set-Content -Encoding utf8 installer/qualification.txt
           if ($identity.ProductName -ne 'T3 Code (Beta)') { throw "Unexpected product identity: $($identity.ProductName)" }
           Get-ChildItem installer -File | Where-Object Name -ne 'SHA256SUMS' |
