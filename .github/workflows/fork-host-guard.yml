@@ -7,6 +7,8 @@ on:
       - "scripts/fork/host/t3-update-guard/**"
       - "scripts/fork/upstream-*.sh"
       - "scripts/fork/test-upstream-stable-tag.sh"
+      - "scripts/fork/publish-release.sh"
+      - "scripts/fork/test-publish-release.sh"
       - ".github/workflows/fork-host-guard.yml"
   push:
     branches: [integration/mcp-events-20261109]
@@ -14,6 +16,8 @@ on:
       - "scripts/fork/host/t3-update-guard/**"
       - "scripts/fork/upstream-*.sh"
       - "scripts/fork/test-upstream-stable-tag.sh"
+      - "scripts/fork/publish-release.sh"
+      - "scripts/fork/test-publish-release.sh"
 
 permissions:
   contents: read
@@ -27,6 +31,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Run test-upstream-stable-tag.sh
         run: bash scripts/fork/test-upstream-stable-tag.sh
+      - name: Run test-publish-release.sh
+        run: bash scripts/fork/test-publish-release.sh
 
   guard-tests:
     name: Update guard tests

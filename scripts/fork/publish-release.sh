@@ -17,7 +17,14 @@ case "$arch" in
 esac
 archive="t3-$version-linux-$arch.tar.gz"
 compatibility_note_marker=CODEX_SHADOW_COMPATIBILITY_RELEASE_NOTE_V1
-previous_preview=$(git tag --list 'v*-preview.*' --merged "$target" --sort=-v:refname | head -n 1)
+# Upstream preview tags share the fork's naming; only fork releases carry this publisher.
+previous_preview=
+for tag in $(git tag --list 'v*-preview.*' --merged "$target" --sort=-v:refname); do
+  if git cat-file -e "$tag:scripts/fork/publish-release.sh" 2>/dev/null; then
+    previous_preview=$tag
+    break
+  fi
+done
 include_compatibility_note=1
 if [[ -n "$previous_preview" ]] &&
   git grep -Fq "$compatibility_note_marker" "$previous_preview" -- scripts/fork/publish-release.sh; then
