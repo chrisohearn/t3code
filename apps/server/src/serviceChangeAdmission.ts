@@ -118,6 +118,33 @@ const linuxProcessStartTicks = async (pid: number): Promise<string> => {
   return startTicks;
 };
 
+const readLinuxBootId = async () => {
+  const bootId = (await NodeFS.promises.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+  if (!/^[a-f0-9-]{36}$/i.test(bootId)) throw new Error("Current Linux boot ID is invalid.");
+  return bootId;
+};
+
+interface ProcessIncarnation {
+  readonly bootId: string;
+  readonly startTicks: string;
+}
+
+let currentProcessIncarnation: ProcessIncarnation | undefined;
+
+// Without Linux /proc the token stays pid-only; the host guard only runs on Linux.
+const readCurrentProcessIncarnation = async (): Promise<ProcessIncarnation | undefined> => {
+  if (currentProcessIncarnation !== undefined) return currentProcessIncarnation;
+  try {
+    currentProcessIncarnation = {
+      bootId: await readLinuxBootId(),
+      startTicks: await linuxProcessStartTicks(process.pid),
+    };
+  } catch {
+    return undefined;
+  }
+  return currentProcessIncarnation;
+};
+
 const errorHasCode = (cause: unknown, code: string) =>
   typeof cause === "object" && cause !== null && "code" in cause && cause.code === code;
 
@@ -326,12 +353,7 @@ const removeStaleFence = async (paths: AdmissionPaths) => {
 
   let currentBootId: string;
   try {
-    currentBootId = (
-      await NodeFS.promises.readFile("/proc/sys/kernel/random/boot_id", "utf8")
-    ).trim();
-    if (!/^[a-f0-9-]{36}$/i.test(currentBootId)) {
-      throw new Error("Current Linux boot ID is invalid.");
-    }
+    currentBootId = await readLinuxBootId();
   } catch (cause) {
     throw new ServiceChangeAdmissionError({ stage: "fence", cause });
   }
@@ -373,10 +395,12 @@ const createAdmission = (baseDir: string) => {
             paths.active,
             `${process.pid}-${NodeCrypto.randomUUID()}.json`,
           );
-          await NodeFS.promises.writeFile(tokenPath, JSON.stringify({ pid: process.pid }), {
-            mode: 0o600,
-            flag: "wx",
-          });
+          const incarnation = await readCurrentProcessIncarnation();
+          await NodeFS.promises.writeFile(
+            tokenPath,
+            JSON.stringify({ pid: process.pid, ...incarnation }),
+            { mode: 0o600, flag: "wx" },
+          );
           createdLease = { tokenPath, references: 1 } satisfies AdmissionLease;
           return createdLease;
         }),
