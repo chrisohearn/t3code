@@ -26,6 +26,7 @@ import {
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
+  ScheduledTaskOutputSchema,
 } from "./scheduledTask.ts";
 import {
   ProviderInteractionMode,
@@ -52,6 +53,7 @@ import {
   OrchestrationV2RunStatus,
   OrchestrationV2RunAttempt,
   OrchestrationV2StartedExecution,
+  OrchestrationV2WorktreeCreation,
   OrchestrationV2RunStop,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
@@ -538,6 +540,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
+  worktreeCreation: Schema.optional(OrchestrationV2WorktreeCreation),
   originalExecution: Schema.optional(
     Schema.Struct({
       attemptId: RunAttemptId,
@@ -865,6 +868,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
   prompt: OrchestratorMcpPrompt,
+  requiredOutputSchema: Schema.optional(Schema.NullOr(ScheduledTaskOutputSchema)),
   schedule: OrchestratorMcpSchedule,
   title: Schema.optional(OrchestratorMcpTitle),
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
@@ -912,6 +916,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   scheduledTaskId: ScheduledTaskId,
   title: Schema.String,
   prompt: Schema.String,
+  requiredOutputSchema: Schema.optional(ScheduledTaskOutputSchema),
   enabled: Schema.Boolean,
   projectId: ProjectId,
   boundThreadId: Schema.NullOr(ThreadId),
@@ -970,6 +975,7 @@ export type OrchestratorMcpListScheduledTasksResult =
 export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   scheduledTaskId: ScheduledTaskId,
+  requiredOutputSchema: Schema.optional(Schema.NullOr(ScheduledTaskOutputSchema)),
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
   schedule: Schema.optional(OrchestratorMcpSchedule),

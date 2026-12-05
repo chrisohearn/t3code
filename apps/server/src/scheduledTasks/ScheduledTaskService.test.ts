@@ -479,6 +479,89 @@ it.effect.each([
     heldWarning: false,
   },
   { name: "completes", run: "completed", status: "succeeded", error: null, heldWarning: false },
+  {
+    name: "completes without the required structured output",
+    run: "completed",
+    status: "failed",
+    error: "The run ended without its required output.",
+    needsOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "completes with the required structured output",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    submitsOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "completes the same occurrence on its bounded continuation",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    continuationSubmits: true,
+    heldWarning: false,
+  },
+  {
+    name: "reports an incomplete checkpoint",
+    run: "completed",
+    status: "failed",
+    error: "The run submitted an incomplete checkpoint.",
+    needsOutput: true,
+    incompleteOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a complete checkpoint for another occurrence",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossOccurrence: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a complete checkpoint naming another thread",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossThread: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a bare run after opting in",
+    run: "completed",
+    status: "failed",
+    error: "The scheduled run lost its required output schema.",
+    needsOutput: true,
+    bareRun: true,
+    heldWarning: false,
+  },
+  {
+    name: "continues two progressing checkpoints and then completes",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    progresses: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a higher revision that replaces resolved repository identities",
+    run: "completed",
+    status: "failed",
+    error: "The run submitted an incomplete checkpoint.",
+    needsOutput: true,
+    progresses: true,
+    replacesIdentity: true,
+    heldWarning: false,
+  },
   // The Jarvis inbox heartbeat failed this way on its first launch and still read as succeeded.
   {
     name: "fails workspace preparation on its first launch",
@@ -535,15 +618,43 @@ it.effect.each([
     const joins = "joins" in outcome;
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make("");
+    const continuations = yield* Ref.make(0);
+    const requiredOutputSchema = "needsOutput" in outcome ? { type: "object" } : undefined;
     const run = {
       id: "run:2",
+      threadId,
       status: outcome.run,
+      ...(requiredOutputSchema === undefined || "bareRun" in outcome
+        ? {}
+        : { outputSchema: requiredOutputSchema }),
       rootNodeId: "node:root",
       completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
     };
     const layer = followerLayer(
       Layer.mock(ThreadManagementService.ThreadManagementService)({
-        sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
+        sendToThread: (input) =>
+          Effect.gen(function* () {
+            assert.deepEqual(input.outputSchema, requiredOutputSchema);
+            if (input.messageId.startsWith("scheduled-output-continuation:")) {
+              const originalMessageId = yield* Ref.get(sent);
+              const step = yield* Ref.get(continuations);
+              const revision =
+                "progresses" in outcome ? step + 1 : "incompleteOutput" in outcome ? 1 : 0;
+              assert.equal(
+                input.messageId,
+                `scheduled-output-continuation:${originalMessageId}:${revision}`,
+              );
+              assert.isTrue(input.respectSnooze);
+              assert.equal(input.scheduledTaskId, "task:quota");
+              assert.equal(input.createdBy, "system");
+              assert.equal(input.creationSource, "server");
+              assert.equal(input.mode, "queue");
+              yield* Ref.update(continuations, (count) => count + 1);
+              return { run: { id: `run:continuation:${step + 1}` } } as never;
+            }
+            yield* Ref.set(sent, input.messageId);
+            return {} as never;
+          }),
         // Deleted once its message was sent, so saving and dispatching still see the thread.
         getThreadShell: () =>
           Effect.map(Ref.get(sent), (messageId) =>
@@ -605,6 +716,41 @@ it.effect.each([
                 status: joins && input.runId === "run:3" ? "completed" : run.status,
                 completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
                 userMessageId: "",
+                ...("submitsOutput" in outcome ||
+                "incompleteOutput" in outcome ||
+                "progresses" in outcome ||
+                ("continuationSubmits" in outcome && input.runId === "run:continuation:1")
+                  ? {
+                      output: {
+                        value: {
+                          run_id: "crossOccurrence" in outcome ? "run:other" : "run:2",
+                          thread_id: "crossThread" in outcome ? "thread:other" : threadId,
+                          completion:
+                            "incompleteOutput" in outcome ||
+                            ("progresses" in outcome && input.runId !== "run:continuation:2")
+                              ? "incomplete"
+                              : "complete",
+                          ...("replacesIdentity" in outcome
+                            ? {
+                                progress: {
+                                  stage: input.runId === "run:continuation:1" ? 2 : 1,
+                                  outcome_resolved: true,
+                                  resolved_repositories: [
+                                    input.runId === "run:continuation:1"
+                                      ? "owner/new"
+                                      : "owner/old",
+                                  ],
+                                  resolved_issues: [],
+                                },
+                              }
+                            : {}),
+                          checkpoint_revision:
+                            input.runId === "run:continuation:1" && "progresses" in outcome ? 2 : 1,
+                        },
+                        submittedAt: "2026-01-01T00:00:00.000Z",
+                      },
+                    }
+                  : {}),
               },
               timedOut: false,
             } as never;
@@ -619,10 +765,11 @@ it.effect.each([
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert({
+      const taskInput = {
         id: ScheduledTaskId.make("task:quota"),
         title: "Quota bookkeeping",
         prompt: "Update the notes",
+        ...(requiredOutputSchema === undefined ? {} : { requiredOutputSchema }),
         enabled: true,
         schedule: { type: "interval", everyMs: 60_000 },
         projectId,
@@ -631,7 +778,21 @@ it.effect.each([
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
         interactionMode: "default",
-      });
+      } as const;
+      if (requiredOutputSchema !== undefined) {
+        const invalid = yield* service
+          .upsert({
+            ...taskInput,
+            requiredOutputSchema: {
+              type: "object",
+              properties: { completion: { const: "complete" } },
+              additionalProperties: false,
+            },
+          })
+          .pipe(Effect.flip);
+        assert.include(invalid.message, "must declare completion and run_id");
+      }
+      const { task } = yield* service.upsert(taskInput);
       const dispatched = yield* service.runNow({ id: task.id });
       if (outcome.heldWarning) {
         const sql = yield* SqlClient.SqlClient;
@@ -640,8 +801,16 @@ it.effect.each([
           WHERE task_id = ${task.id}`;
       }
       // Pending: the stored status stays the one before this run, a status every client knows.
-      assert.equal(dispatched.task.lastRunStatus, "never");
+      assert.equal(
+        dispatched.task.lastRunStatus,
+        "never",
+        dispatched.task.lastRunError ?? undefined,
+      );
       assert.equal(dispatched.task.runInProgressSince, dispatched.task.lastRunAt);
+      if (requiredOutputSchema !== undefined) {
+        const duplicate = yield* Effect.result(service.runNow({ id: task.id }));
+        assert.equal(duplicate._tag, "Failure");
+      }
       const settled = yield* service.subscribeList().pipe(
         Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
         Stream.filter((current) => current?.runInProgressSince === undefined),
@@ -655,6 +824,16 @@ it.effect.each([
         { status: outcome.status, error: outcome.error },
       );
       assert.equal(recorded?.runCount, 1);
+      assert.equal(
+        yield* Ref.get(continuations),
+        "replacesIdentity" in outcome
+          ? 1
+          : "progresses" in outcome
+            ? 2
+            : "needsOutput" in outcome && !("submitsOutput" in outcome) && !("bareRun" in outcome)
+              ? 1
+              : 0,
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -849,6 +1028,124 @@ it.effect("a run still going when the next one starts cannot overwrite the newer
         },
         { status: "succeeded", error: null, since: undefined },
       );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { status: "completed", result: "succeeded", error: null },
+  { status: "cancelled", result: "failed", error: "The run was cancelled." },
+  { status: "completed", result: "succeeded", error: null, progresses: true },
+] as const)("restart follows a $status checkpoint continuation without resending it", (scenario) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const id = ScheduledTaskId.make("task:required-restart");
+    const projectId = ProjectId.make("project:test");
+    const threadId = ThreadId.make("thread:required-restart");
+    const startedAt = "2026-11-12T17:44:47.869Z";
+    const schema = { type: "object" };
+    const messageId = `scheduled-task-message:${id}:${Date.parse(startedAt)}:scheduled`;
+    const progresses = "progresses" in scenario;
+    const continuationId = `scheduled-output-continuation:${messageId}:${progresses ? 2 : 0}`;
+    const incomplete = (revision: number) => ({
+      value: {
+        completion: "incomplete",
+        run_id: "run:original",
+        thread_id: threadId,
+        checkpoint_revision: revision,
+      },
+      submittedAt: startedAt,
+    });
+    const runs = [
+      {
+        id: "run:original",
+        threadId,
+        status: "completed",
+        userMessageId: messageId,
+        outputSchema: schema,
+        ...(progresses ? { output: incomplete(1) } : {}),
+      },
+      ...(progresses
+        ? [
+            {
+              id: "run:progress",
+              threadId,
+              status: "completed",
+              userMessageId: `scheduled-output-continuation:${messageId}:1`,
+              outputSchema: schema,
+              output: incomplete(2),
+            },
+          ]
+        : []),
+      {
+        id: "run:continuation",
+        threadId,
+        status: scenario.status,
+        userMessageId: continuationId,
+        outputSchema: schema,
+        ...(scenario.status === "completed"
+          ? {
+              output: {
+                value: { completion: "complete", run_id: "run:original", thread_id: threadId },
+                submittedAt: startedAt,
+              },
+            }
+          : {}),
+      },
+    ];
+    const ended = yield* Deferred.make<void>();
+    const sends = yield* Ref.make(0);
+    yield* insertRow(sql, { id, next: null, enabled: 1, status: "succeeded" }, startedAt);
+    yield* sql`
+      UPDATE scheduled_tasks
+      SET last_run_at = ${startedAt}, required_output_schema_json = ${JSON.stringify(schema)}
+      WHERE task_id = ${id}
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES (${messageId}, ${threadId}, 'run:original', 'user', 0, ${startedAt}, ${startedAt}, '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES
+        ('run:original', ${threadId}, 1, 'codex', 'completed', ${startedAt}, ${JSON.stringify(runs[0])})
+    `;
+    const layer = followerLayer(
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: () => Effect.succeed(threadShell(projectId)),
+        getProjectThreadRecords: () =>
+          Effect.succeed({
+            runs,
+            messages: [{ id: messageId, runId: "run:original" }],
+            turnItems: [],
+          } as never),
+        sendToThread: () => Ref.update(sends, (count) => count + 1).pipe(Effect.as({} as never)),
+        waitForThread: (input) =>
+          Deferred.await(ended).pipe(
+            Effect.as({
+              threadId,
+              run: { ...runs.find((run) => run.id === input.runId), completedAt: null },
+              timedOut: false,
+            } as never),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const settled = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((task) => task.id === id)),
+        Stream.filter((task) => task !== undefined && task.runInProgressSince === undefined),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      assert.isDefined((yield* service.list()).tasks[0]?.runInProgressSince);
+      yield* Deferred.succeed(ended, undefined);
+      const recorded = Option.getOrThrow(yield* Fiber.join(settled));
+      assert.equal(recorded?.lastRunStatus, scenario.result);
+      assert.equal(recorded?.lastRunError, scenario.error);
+      assert.equal(yield* Ref.get(sends), 0);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -333,6 +333,9 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     scheduledTaskId: task.id,
     title: task.title,
     prompt: task.prompt,
+    ...(task.requiredOutputSchema === undefined
+      ? {}
+      : { requiredOutputSchema: task.requiredOutputSchema }),
     enabled: task.enabled,
     projectId: task.projectId,
     boundThreadId: task.threadId,
@@ -1112,6 +1115,7 @@ function threadRun(
     (attempt) => attempt.runId === run.id && attempt.attemptOrdinal === 1,
   );
   return {
+    ...(run.worktreeCreation === undefined ? {} : { worktreeCreation: run.worktreeCreation }),
     ...(original === undefined
       ? {}
       : {
@@ -2604,6 +2608,9 @@ const make = Effect.gen(function* () {
       const upsertInput: ScheduledTaskUpsertInput = {
         title,
         prompt: input.prompt,
+        ...(input.requiredOutputSchema === undefined
+          ? {}
+          : { requiredOutputSchema: input.requiredOutputSchema }),
         enabled: input.enabled ?? true,
         schedule: input.schedule,
         projectId,
@@ -2729,6 +2736,9 @@ const make = Effect.gen(function* () {
           requireExisting: true,
           title: input.title ?? existing.title,
           prompt: input.prompt ?? existing.prompt,
+          ...(input.requiredOutputSchema === undefined
+            ? {}
+            : { requiredOutputSchema: input.requiredOutputSchema }),
           enabled: input.enabled ?? existing.enabled,
           schedule: input.schedule ?? existing.schedule,
           projectId: existing.projectId,

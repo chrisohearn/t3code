@@ -1,3 +1,4 @@
+import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import * as McpClientThreads from "../persistence/McpClientThreads.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
@@ -592,7 +593,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
     Layer.provide(
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
     ),
-    Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+    Layer.provide(
+      Layer.merge(Layer.mock(GitVcsDriver.GitVcsDriver)({}), Layer.mock(GitWorkflowService)({})),
+    ),
     Layer.provide(Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({})),
     Layer.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-delegation-box-" }).pipe(

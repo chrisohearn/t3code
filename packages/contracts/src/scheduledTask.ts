@@ -238,10 +238,16 @@ export function scheduledTaskThreadMode(
   return task.threadMode ?? (task.threadId === null ? "new_thread" : "continue");
 }
 
+export const ScheduledTaskOutputSchema = Schema.Record(Schema.String, Schema.Json).annotate({
+  description:
+    'Result schema for this occurrence. Completion requires a valid submitted result with completion: "complete".',
+});
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
+  requiredOutputSchema: Schema.optional(ScheduledTaskOutputSchema),
   enabled: Schema.Boolean,
   schedule: ScheduledTaskSchedule,
   projectId: ProjectId,
@@ -298,6 +304,7 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   commandId: Schema.optional(CommandId),
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
+  requiredOutputSchema: Schema.optional(Schema.NullOr(ScheduledTaskOutputSchema)),
   enabled: Schema.Boolean,
   schedule: ScheduledTaskUpsertSchedule,
   projectId: ProjectId,

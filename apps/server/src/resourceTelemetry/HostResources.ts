@@ -1,5 +1,5 @@
 import * as NodeOS from "node:os";
-import type { HostResourcesSnapshot } from "@t3tools/contracts";
+import type { HostMemoryPressure, HostResourcesSnapshot } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -76,6 +76,22 @@ const make = Effect.fn("makeHostResources")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+
+  const memoryPressure = Effect.gen(function* (): Effect.fn.Return<HostMemoryPressure> {
+    if (platform !== "linux") return { status: "unsupported" };
+    const raw = yield* readFile("/proc/pressure/memory");
+    const readAverage = (type: "some" | "full") => {
+      const field = raw.split("\n").find((line) => line.startsWith(`${type} `));
+      const text = field?.match(/\bavg10=(\d+(?:\.\d+)?)/)?.[1];
+      const value = text === undefined ? NaN : Number(text);
+      return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+    };
+    const someAvg10 = readAverage("some");
+    const fullAvg10 = readAverage("full");
+    return someAvg10 === null || fullAvg10 === null
+      ? { status: "unavailable" }
+      : { status: "available", someAvg10, fullAvg10 };
+  });
 
   const sample = Effect.fn("HostResources.sample")(function* () {
     // cgroup v2 only; limits of the server's own cgroup, which is `/` inside a container.
@@ -178,6 +194,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       cpuCount,
       availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, availableMemoryBytes)),
       totalMemoryBytes,
+      memoryPressure: yield* memoryPressure,
     };
   });
 
