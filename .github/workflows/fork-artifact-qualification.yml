@@ -40,6 +40,8 @@ jobs:
       reusable_workflow_ref: ${{ steps.version.outputs.reusable_workflow_ref }}
       reusable_workflow_sha: ${{ steps.version.outputs.reusable_workflow_sha }}
       reusable_workflow_blob: ${{ steps.version.outputs.reusable_workflow_blob }}
+      source_reusable_workflow_sha: ${{ steps.version.outputs.source_reusable_workflow_sha }}
+      source_reusable_workflow_blob: ${{ steps.version.outputs.source_reusable_workflow_blob }}
     steps:
       - name: Checkout workflow ref and tags
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -70,6 +72,17 @@ jobs:
           reusable_workflow_path=.github/workflows/release-desktop.yml
           reusable_workflow_ref="$CALLER_WORKFLOW_SHA:$reusable_workflow_path"
           reusable_workflow_blob=$(git rev-parse "$CALLER_WORKFLOW_SHA:$reusable_workflow_path")
+          source_reusable_workflow_blob=$(git rev-parse "$source_sha:$reusable_workflow_path")
+          for workflow_ref in "$CALLER_WORKFLOW_SHA" "$source_sha"; do
+            if ! git show "$workflow_ref:$reusable_workflow_path" | grep -Fq 'name: Restore web asset manifest'; then
+              echo "$workflow_ref:$reusable_workflow_path lacks the required web-manifest restore step" >&2
+              exit 1
+            fi
+            if ! git show "$workflow_ref:$reusable_workflow_path" | grep -Fq 'mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"'; then
+              echo "$workflow_ref:$reusable_workflow_path does not restore the staged manifest at the CLI archive path" >&2
+              exit 1
+            fi
+          done
           {
             printf 'value=%s\ntag=%s\nsha=%s\ntree=%s\nsource_ci_blob=%s\n' \
               "$version" "$TAG" "$source_sha" "$source_tree" "$source_ci_blob"
@@ -77,6 +90,8 @@ jobs:
               "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$caller_workflow_blob"
             printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
               "$reusable_workflow_path" "$reusable_workflow_ref" "$CALLER_WORKFLOW_SHA" "$reusable_workflow_blob"
+            printf 'source_reusable_workflow_sha=%s\nsource_reusable_workflow_blob=%s\n' \
+              "$source_sha" "$source_reusable_workflow_blob"
           } >> "$GITHUB_OUTPUT"
 
   bundle:
@@ -189,6 +204,8 @@ jobs:
           REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
           REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
           REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
+          SOURCE_REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.source_reusable_workflow_sha }}
+          SOURCE_REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.source_reusable_workflow_blob }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-arm64"
@@ -203,6 +220,8 @@ jobs:
             "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$CALLER_WORKFLOW_BLOB" >> release-cli/build-info.txt
           printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
             "$REUSABLE_WORKFLOW_PATH" "$REUSABLE_WORKFLOW_REF" "$REUSABLE_WORKFLOW_SHA" "$REUSABLE_WORKFLOW_BLOB" >> release-cli/build-info.txt
+          printf 'source_reusable_workflow_sha=%s\nsource_reusable_workflow_blob=%s\n' \
+            "$SOURCE_REUSABLE_WORKFLOW_SHA" "$SOURCE_REUSABLE_WORKFLOW_BLOB" >> release-cli/build-info.txt
           (cd release-cli && sha256sum "t3-$VERSION-linux-arm64.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Upload native ARM64 archive and checksum
@@ -288,6 +307,8 @@ jobs:
           REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
           REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
           REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
+          SOURCE_REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.source_reusable_workflow_sha }}
+          SOURCE_REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.source_reusable_workflow_blob }}
         run: |
           set -euo pipefail
           mkdir -p qualification
@@ -298,6 +319,8 @@ jobs:
               "$CALLER_WORKFLOW_REF" "$CALLER_WORKFLOW_SHA" "$CALLER_WORKFLOW_BLOB"
             printf 'reusable_workflow_path=%s\nreusable_workflow_ref=%s\nreusable_workflow_sha=%s\nreusable_workflow_blob=%s\n' \
               "$REUSABLE_WORKFLOW_PATH" "$REUSABLE_WORKFLOW_REF" "$REUSABLE_WORKFLOW_SHA" "$REUSABLE_WORKFLOW_BLOB"
+            printf 'source_reusable_workflow_sha=%s\nsource_reusable_workflow_blob=%s\n' \
+              "$SOURCE_REUSABLE_WORKFLOW_SHA" "$SOURCE_REUSABLE_WORKFLOW_BLOB"
             find artifacts -type f -print0 | sort -z | while IFS= read -r -d '' file; do
               printf 'artifact=%s sha256=%s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)"
             done
@@ -337,6 +360,8 @@ jobs:
           REUSABLE_WORKFLOW_REF: ${{ needs.prepare.outputs.reusable_workflow_ref }}
           REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.reusable_workflow_sha }}
           REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.reusable_workflow_blob }}
+          SOURCE_REUSABLE_WORKFLOW_SHA: ${{ needs.prepare.outputs.source_reusable_workflow_sha }}
+          SOURCE_REUSABLE_WORKFLOW_BLOB: ${{ needs.prepare.outputs.source_reusable_workflow_blob }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Get-ChildItem installer -Filter '*.exe' | Select-Object -First 1
@@ -364,6 +389,8 @@ jobs:
             "reusable_workflow_ref=$env:REUSABLE_WORKFLOW_REF"
             "reusable_workflow_sha=$env:REUSABLE_WORKFLOW_SHA"
             "reusable_workflow_blob=$env:REUSABLE_WORKFLOW_BLOB"
+            "source_reusable_workflow_sha=$env:SOURCE_REUSABLE_WORKFLOW_SHA"
+            "source_reusable_workflow_blob=$env:SOURCE_REUSABLE_WORKFLOW_BLOB"
           ) | Set-Content -Encoding utf8 installer/qualification.txt
           if ($identity.ProductName -ne 'T3 Code (Beta)') { throw "Unexpected product identity: $($identity.ProductName)" }
           Get-ChildItem installer -File | Where-Object Name -ne 'SHA256SUMS' |
