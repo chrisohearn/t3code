@@ -861,6 +861,9 @@ export interface ProjectionStoreV2Shape {
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly hasQueuedGoalDelivery: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
@@ -6894,6 +6897,51 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const hasQueuedGoalDelivery: ProjectionStoreV2Shape["hasQueuedGoalDelivery"] = (threadId) =>
+      sql<{ readonly ready: number }>`
+        SELECT 1 AS ready FROM orchestration_v2_projection_runs AS run
+        JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+        JOIN orchestration_v2_projection_messages AS message
+          ON message.thread_id = run.thread_id
+          AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
+        WHERE run.thread_id = ${threadId} AND run.status = 'queued'
+          AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+          AND json_extract(thread.payload_json, '$.frozen') IS NULL
+          AND json_extract(run.payload_json, '$.queueHeld') IS NOT 1
+          AND json_extract(run.payload_json, '$.snoozeDeferred') IS NOT 1
+          AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+          AND json_extract(message.payload_json, '$.delegatedCompletion') IS NULL
+          AND (
+            (
+              json_extract(message.payload_json, '$.notification') IS NULL
+              AND (
+                json_extract(message.payload_json, '$.createdBy') = 'user'
+                OR json_extract(message.payload_json, '$.senderClient.sessionId') IS NOT NULL
+                OR json_extract(message.payload_json, '$.senderThreadId') IS NOT NULL
+                OR json_extract(message.payload_json, '$.linkedSender.threadId') IS NOT NULL
+              )
+            )
+            OR (
+              json_extract(message.payload_json, '$.creationSource') = 'server'
+              AND json_extract(message.payload_json, '$.notification.source.kind') = 'monitor'
+              AND json_extract(message.payload_json, '$.notification.source.pullRequest.watchStartedAt') IS NOT NULL
+              AND (
+                json_extract(message.payload_json, '$.notification.source.pullRequest.watchEnded') = 1
+                OR json_extract(message.payload_json, '$.notification.outcome') IN ('completed', 'failed', 'cancelled')
+              )
+            )
+            OR (
+              json_extract(message.payload_json, '$.creationSource') = 'server'
+              AND json_extract(message.payload_json, '$.notification.source.kind') IN ('command', 'background_command', 'subagent', 'delegated_task')
+              AND json_extract(message.payload_json, '$.notification.outcome') IN ('completed', 'failed', 'cancelled')
+            )
+          )
+        LIMIT 1
+      `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const getHeldQueuedRuns: ProjectionStoreV2Shape["getHeldQueuedRuns"] = (threadId) =>
       sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_runs
@@ -10320,6 +10368,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
+      hasQueuedGoalDelivery: readOnReader(hasQueuedGoalDelivery),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),

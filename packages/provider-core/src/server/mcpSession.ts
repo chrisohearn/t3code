@@ -20,6 +20,8 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  /** A queued material input or terminal callback can use the next clean goal boundary. */
+  readonly hasQueuedGoalDelivery?: Effect.Effect<boolean>;
 }
 
 export function withAgentDeviceEnvironment(

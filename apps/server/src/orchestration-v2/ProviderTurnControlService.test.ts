@@ -193,6 +193,7 @@ function layerProjectionStore(
       getRun: () => Effect.die("not used"),
       isNodeStored: () => Effect.die("not used"),
       canStartQueuedRun: () => Effect.die("not used"),
+      hasQueuedGoalDelivery: () => Effect.die("not used"),
       getHeldQueuedRuns: () => Effect.die("not used"),
       getRecoveryThreadIds: () => Effect.die("unused getRecoveryThreadIds"),
       getUnreadableThreadIds: () => Effect.die("unused getUnreadableThreadIds"),
