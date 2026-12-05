@@ -9,6 +9,7 @@ set -euo pipefail
 
 version=${1:?version}; artifacts=${2:?artifacts dir}; target=${3:?target commit}; notes=${4:?notes}
 repo_slug=${T3_FORK_REPO:-chrisohearn/t3code}
+log() { printf '[publish-release] %s\n' "$*" >&2; }
 arch=${T3_FORK_ARCH:-x64}
 case "$arch" in
   x64|arm64) ;;
@@ -31,6 +32,80 @@ built=$(cut -d' ' -f2 "$artifacts/../build.txt")
 git merge-base --is-ancestor "$target" "origin/${T3_FORK_BRANCH:-integration/mcp-events-20261109}" ||
   { echo "target $target is not on the pushed integration branch" >&2; exit 1; }
 (cd "$artifacts" && [[ "$(cat SHA256SUMS)" == *"  $archive" ]] && sha256sum -c SHA256SUMS)
-gh release create "v$version" -R "$repo_slug" --target "$(git rev-parse "$target")" --prerelease \
-  --title "v$version" --notes "$notes" "$artifacts/$archive" "$artifacts/SHA256SUMS"
+
+tag="v$version"
+tag_ref="refs/tags/$tag"
+target_commit=$(git rev-parse "$target^{commit}")
+normalize_github_repo_url() {
+  local url=$1 path
+  case "$url" in
+    https://github.com/*) path=${url#https://github.com/} ;;
+    http://github.com/*) path=${url#http://github.com/} ;;
+    ssh://git@github.com/*) path=${url#ssh://git@github.com/} ;;
+    git@github.com:*) path=${url#git@github.com:} ;;
+    *) return 1 ;;
+  esac
+  path=${path%.git}
+  [[ "$path" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  printf '%s\n' "${path,,}"
+}
+[[ "$repo_slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+  echo "invalid release repository slug" >&2
+  exit 2
+}
+expected_repo=${repo_slug,,}
+mapfile -t push_urls < <(git remote get-url --push --all origin)
+((${#push_urls[@]} == 1)) || {
+  echo "refusing publication: origin must have exactly one push destination for $repo_slug" >&2
+  exit 1
+}
+push_url=${push_urls[0]}
+push_repo=$(normalize_github_repo_url "$push_url") || {
+  echo "refusing publication: origin push destination is not a recognized GitHub repository URL" >&2
+  exit 1
+}
+[[ "$push_repo" == "$expected_repo" ]] || {
+  echo "refusing publication: origin push destination does not match release repository $repo_slug" >&2
+  exit 1
+}
+remote_tag_commit() {
+  local refs peeled direct
+  refs=$(git ls-remote "$push_url" "$tag_ref" "${tag_ref}^{}")
+  peeled=$(awk -v ref="${tag_ref}^{}" '$2 == ref { print $1 }' <<<"$refs")
+  if [[ -n "$peeled" ]]; then
+    printf '%s\n' "$peeled"
+    return
+  fi
+  direct=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<<"$refs")
+  if [[ -n "$direct" ]]; then
+    printf '%s\n' "$direct"
+  fi
+}
+
+published_tag_commit=$(remote_tag_commit)
+if [[ -n "$published_tag_commit" ]]; then
+  [[ "$published_tag_commit" == "$target_commit" ]] || {
+    echo "refusing to publish $tag: remote tag points to $published_tag_commit, expected $target_commit" >&2
+    exit 1
+  }
+  log "verified existing $tag at $target_commit"
+else
+  if ! git push "$push_url" "$target_commit:$tag_ref"; then
+    published_tag_commit=$(remote_tag_commit)
+    [[ "$published_tag_commit" == "$target_commit" ]] || {
+      echo "could not create $tag at $target_commit; remote tag is ${published_tag_commit:-absent}" >&2
+      exit 1
+    }
+    log "verified concurrent creation of $tag at $target_commit"
+  else
+    log "pushed $tag at $target_commit"
+  fi
+fi
+published_tag_commit=$(remote_tag_commit)
+[[ "$published_tag_commit" == "$target_commit" ]] || {
+  echo "remote tag $tag changed during publication: ${published_tag_commit:-absent}, expected $target_commit" >&2
+  exit 1
+}
+gh release create "$tag" -R "$repo_slug" --verify-tag --prerelease \
+  --title "$tag" --notes "$notes" "$artifacts/$archive" "$artifacts/SHA256SUMS"
 gh release view "v$version" -R "$repo_slug" --json assets,isPrerelease --jq '{isPrerelease, assets: [.assets[].name]}'
