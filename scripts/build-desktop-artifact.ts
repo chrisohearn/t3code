@@ -2859,7 +2859,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
-  if (!isDesktopPreviewVersion(version)) {
+  const qualifyWindowsPreviewFeed =
+    platform === "win" &&
+    target === "nsis" &&
+    /-preview\.\d{8}\.\d+$/.test(version) &&
+    (yield* Config.Boolean("T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED").pipe(
+      Config.withDefault(false),
+    ));
+  if (!isDesktopPreviewVersion(version) || qualifyWindowsPreviewFeed) {
     const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
     if (publishConfig) {
       buildConfig.publish = [publishConfig];

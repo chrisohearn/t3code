@@ -556,6 +556,57 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect("embeds the fork feed only in opted-in Windows preview installers", () =>
+    Effect.gen(function* () {
+      const previewVersion = "0.0.41-preview.20260912.1589";
+      const windows = yield* createBuildConfig(
+        "win",
+        "nsis",
+        previewVersion,
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      const pullRequest = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.0.33-pr.8182.1",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      const linux = yield* createBuildConfig(
+        "linux",
+        "AppImage",
+        previewVersion,
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+
+      assert.deepStrictEqual(windows.publish, [
+        { provider: "github", owner: "chrisohearn", repo: "t3code", releaseType: "release" },
+      ]);
+      assert.isNull(pullRequest.publish);
+      assert.isNull(linux.publish);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              GITHUB_REPOSITORY: "pingdotgg/t3code",
+              T3CODE_DESKTOP_UPDATE_REPOSITORY: "chrisohearn/t3code",
+              T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED: "true",
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+
   it.effect("names the Electron window class in the Linux desktop entry", () =>
     Effect.gen(function* () {
       const linux = yield* createBuildConfig(
