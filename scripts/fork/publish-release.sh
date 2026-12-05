@@ -54,19 +54,13 @@ normalize_github_repo_url() {
   exit 2
 }
 expected_repo=${repo_slug,,}
-push_urls=()
-while IFS= read -r push_url; do
-  [[ -n "$push_url" ]] && push_urls+=("$push_url")
-done < <(git config --get-all remote.origin.pushurl || true)
-if ((${#push_urls[@]} == 0)); then
-  origin_url=$(git config --get remote.origin.url || true)
-  [[ -n "$origin_url" ]] && push_urls+=("$origin_url")
-fi
+mapfile -t push_urls < <(git remote get-url --push --all origin)
 ((${#push_urls[@]} == 1)) || {
   echo "refusing publication: origin must have exactly one push destination for $repo_slug" >&2
   exit 1
 }
-push_repo=$(normalize_github_repo_url "${push_urls[0]}") || {
+push_url=${push_urls[0]}
+push_repo=$(normalize_github_repo_url "$push_url") || {
   echo "refusing publication: origin push destination is not a recognized GitHub repository URL" >&2
   exit 1
 }
@@ -76,7 +70,7 @@ push_repo=$(normalize_github_repo_url "${push_urls[0]}") || {
 }
 remote_tag_commit() {
   local refs peeled direct
-  refs=$(git ls-remote origin "$tag_ref" "${tag_ref}^{}")
+  refs=$(git ls-remote "$push_url" "$tag_ref" "${tag_ref}^{}")
   peeled=$(awk -v ref="${tag_ref}^{}" '$2 == ref { print $1 }' <<<"$refs")
   if [[ -n "$peeled" ]]; then
     printf '%s\n' "$peeled"
@@ -96,7 +90,7 @@ if [[ -n "$published_tag_commit" ]]; then
   }
   log "verified existing $tag at $target_commit"
 else
-  if ! git push origin "$target_commit:$tag_ref"; then
+  if ! git push "$push_url" "$target_commit:$tag_ref"; then
     published_tag_commit=$(remote_tag_commit)
     [[ "$published_tag_commit" == "$target_commit" ]] || {
       echo "could not create $tag at $target_commit; remote tag is ${published_tag_commit:-absent}" >&2

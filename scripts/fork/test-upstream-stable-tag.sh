@@ -147,18 +147,32 @@ mkdir -p "$release_repo/scripts/fork"
 printf 'older publisher\n' >"$release_repo/scripts/fork/publish-release.sh"
 git -C "$release_repo" add tree.txt scripts/fork/publish-release.sh
 git -C "$release_repo" commit -q -m previous-release
-git -C "$release_repo" remote add origin https://github.com/test/fork.git
-git -C "$release_repo" config url."$release_remote".insteadOf https://github.com/test/fork.git
+git -C "$release_repo" remote add origin "$release_remote"
 git -C "$release_repo" tag v0.1.10-preview.20261119.1
 printf '%s\n' 'CODEX_SHADOW_COMPATIBILITY_RELEASE_NOTE_V1' >"$release_repo/scripts/fork/publish-release.sh"
 git -C "$release_repo" add scripts/fork/publish-release.sh
 git -C "$release_repo" commit -q -m add-shadow-compatibility-note
 git -C "$release_repo" push -q -u origin integration
+git -C "$release_repo" config remote.origin.pushurl https://github.com/test/fork.git
 git -C "$release_repo" fetch -q origin
 release_commit=$(git -C "$release_repo" rev-parse HEAD)
 release_version=0.1.10-preview.20261119.2
 release_artifacts="$tmp/release/artifacts"
 mkdir -p "$release_artifacts" "$tmp/release-bin"
+real_git=$(command -v git)
+cat >"$tmp/release-bin/git" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+for arg in "$@"; do
+  if [[ "$arg" == "${TEST_PUSH_REMOTE:?}" ]]; then
+    arg=${TEST_LOCAL_PUSH_REMOTE:?}
+  fi
+  args+=("$arg")
+done
+exec "${REAL_GIT:?}" "${args[@]}"
+SH
+chmod +x "$tmp/release-bin/git"
 printf 'build %s\n' "$release_commit" >"$tmp/release/build.txt"
 printf 'archive\n' >"$release_artifacts/t3-$release_version-linux-x64.tar.gz"
 (cd "$release_artifacts" && sha256sum "t3-$release_version-linux-x64.tar.gz" >SHA256SUMS)
@@ -196,6 +210,8 @@ chmod +x "$tmp/release-bin/gh"
   GH_NOTES="$tmp/release-notes" GH_CALLS="$tmp/gh-calls" \
     GH_EXPECT_TAG="v$release_version" GH_EXPECT_SHA="$release_commit" \
     T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+    REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
+    TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$release_version" \
       "$release_artifacts" "$release_commit" 'Upstream sync test note.'
 )
@@ -211,7 +227,8 @@ git -C "$release_repo" tag v0.1.10-preview.20261119.2 "$release_commit"
 printf 'next release tree\n' >>"$release_repo/tree.txt"
 git -C "$release_repo" add tree.txt
 git -C "$release_repo" commit -q -m later-release
-git -C "$release_repo" push -q origin integration
+git -C "$release_repo" push -q "$release_remote" integration
+git -C "$release_repo" fetch -q origin
 next_commit=$(git -C "$release_repo" rev-parse HEAD)
 next_version=0.1.10-preview.20261119.3
 next_artifacts="$tmp/release-next/artifacts"
@@ -224,6 +241,8 @@ printf 'archive\n' >"$next_artifacts/t3-$next_version-linux-x64.tar.gz"
   GH_NOTES="$tmp/next-release-notes" GH_CALLS="$tmp/gh-calls" \
     GH_EXPECT_TAG="v$next_version" GH_EXPECT_SHA="$next_commit" \
     T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+    REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
+    TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$next_version" \
       "$next_artifacts" "$next_commit" 'Later upstream sync note.'
 )
@@ -238,7 +257,7 @@ fi
 # A pre-existing tag at another commit is immutable: refuse before release creation.
 wrong_version=0.1.10-preview.20261119.4
 wrong_tag="v$wrong_version"
-git -C "$release_repo" push -q origin "$release_commit:refs/tags/$wrong_tag"
+git -C "$release_repo" push -q "$release_remote" "$release_commit:refs/tags/$wrong_tag"
 printf 'build %s\n' "$next_commit" >"$tmp/release-next/build.txt"
 : >"$tmp/gh-calls-before-mismatch"
 cp "$tmp/gh-calls" "$tmp/gh-calls-before-mismatch"
@@ -248,6 +267,8 @@ set +e
   GH_NOTES="$tmp/wrong-release-notes" GH_CALLS="$tmp/gh-calls" \
     GH_EXPECT_TAG="$wrong_tag" GH_EXPECT_SHA="$next_commit" \
     T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+    REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
+    TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$wrong_version" \
       "$next_artifacts" "$next_commit" 'Must not publish a mispointed tag.'
 ) >"$tmp/wrong-release.out" 2>&1
@@ -266,6 +287,8 @@ set +e
   GH_NOTES="$tmp/destination-release-notes" GH_CALLS="$tmp/gh-calls" \
     GH_EXPECT_TAG="$destination_tag" GH_EXPECT_SHA="$next_commit" \
     T3_FORK_REPO=test/other T3_FORK_BRANCH=integration \
+    REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
+    TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$destination_version" \
       "$next_artifacts" "$next_commit" 'Must not publish to a mismatched destination.'
 ) >"$tmp/destination-release.out" 2>&1
