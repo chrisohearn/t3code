@@ -1737,9 +1737,16 @@ snapshot_hold_identity() {
 
 cmd_queue_snapshot() (
   snapshot_arguments "$@" || exit 2
-  local operation="$1" point="$2" hold request
+  local operation="$1" point="$2" hold request receipt
   exec 9>>"$LOCK"
   flock -n 9 || { echo "Another service change holds $LOCK." >&2; exit 1; }
+  receipt="$GUARD_STATE/snapshot-receipts/$operation.json"
+  if [[ -e "$receipt" || -L "$receipt" ]]; then
+    snapshot_receipt_matches "$receipt" "$operation" "$point" || {
+      echo "snapshot: operation ID is already bound to a different or invalid receipt" >&2
+      exit 1
+    }
+  fi
   if [[ -e "$SNAPSHOT_QUEUE" || -L "$SNAPSHOT_QUEUE" ]]; then
     [[ -f "$SNAPSHOT_QUEUE" && ! -L "$SNAPSHOT_QUEUE" ]] || exit 1
     jq -e --arg operation "$operation" --arg point "$point" \

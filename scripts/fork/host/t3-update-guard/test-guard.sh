@@ -1085,6 +1085,19 @@ for path in sys.argv[1:]:
   sqlite3 "$DB" "delete from orchestration_v2_projection_runs;"
 
   write_hold 'fixture original hold'
+  mkdir -p "$GUARD_STATE/snapshot-receipts" && chmod 700 "$GUARD_STATE/snapshot-receipts"
+  printf '{"operationId":"conflicting-op","snapshotPoint":"prior-point"}\n' >"$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  chmod 600 "$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  if cmd_queue_snapshot conflicting-op requested-point >/dev/null 2>&1; then fail 'queue reused an operation ID with a receipt for another point'; fi
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'incompatible receipt occupied the queue slot'
+  cmd_queue_snapshot fresh-after-conflict before-stock-switch >/dev/null || fail 'fresh request could not use the queue after incompatible admission'
+  [[ "$(jq -r '.operationId' "$SNAPSHOT_QUEUE")" == fresh-after-conflict ]] || fail 'fresh request was not written after incompatible admission'
+  write_hold 'fixture replacement after incompatible admission'
+  cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate fresh queue after the hold changed'
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'fresh queue remained after its hold changed'
+  pass 'queued snapshot admission rejects a mismatched receipt without consuming the queue slot'
+
+  write_hold 'fixture original hold'
   cmd_queue_snapshot stale-queue before-stock-switch >/dev/null
   write_hold 'fixture replacement hold'
   cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate stale queue'
