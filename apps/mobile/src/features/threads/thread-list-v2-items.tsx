@@ -1132,14 +1132,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       return layoutThreadListV2RowMenuActions(
         {
           nested,
-          direct: [...direct, localized(SNOOZED_MENU_ACTIONS[0]!)],
+          direct:
+            thread.snoozedUntil == null ? direct : [...direct, localized(SNOOZED_MENU_ACTIONS[0]!)],
           reorder: [],
           pin: [],
           secondary: [
             ...titleMenuItems,
             ...autoSettleMenuItems,
             localized(LEGACY_MENU_ACTIONS[0]!),
-            localized(SNOOZED_MENU_ACTIONS[1]!),
+            ...(thread.snoozedUntil == null ? [] : [localized(SNOOZED_MENU_ACTIONS[1]!)]),
           ],
         },
         m,
@@ -1217,6 +1218,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     m,
     swipeActions.secondary,
     thread.branch,
+    thread.snoozedUntil,
     titleMenuItems,
   ]);
   const handleMenuAction = useCallback(

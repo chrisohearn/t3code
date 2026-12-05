@@ -1477,7 +1477,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   )}
                 </span>
                 {variantAction === "unsnooze" ? (
-                  !props.snoozeSupported ? null : (
+                  !props.snoozeSupported || thread.snoozedUntil == null ? null : (
                     <button
                       type="button"
                       aria-label={gt("Wake thread now")}

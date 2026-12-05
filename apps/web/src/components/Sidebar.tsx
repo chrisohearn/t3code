@@ -35,6 +35,7 @@ import {
 import {
   asLaunchingThread,
   createInboxReturnTracker,
+  inboxMergeWake,
   isInboxThreadSnoozed,
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
@@ -3565,7 +3566,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   { now: new Date().toISOString() },
                                   messages,
                                 )
-                              : null
+                              : section === "snoozed"
+                                ? (inboxMergeWake(thread)?.url ?? null)
+                                : null
                           }
                           wokeAt={threadWokeAt(thread, { now: snoozeNow })}
                           isActive={routeRowThreadKey === threadKey}

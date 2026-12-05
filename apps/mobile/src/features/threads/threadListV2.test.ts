@@ -25,6 +25,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -50,6 +51,7 @@ import {
 } from "./threadListV2";
 
 const environmentId = EnvironmentId.make("environment-1");
+const decodePullRequestLink = Schema.decodeUnknownSync(ThreadPullRequestLink);
 const decodeThreadShell = Schema.decodeUnknownSync(OrchestrationV2ThreadShell);
 
 function makeThread(
@@ -1754,6 +1756,53 @@ describe("Working section beta", () => {
     });
   const ids = (layout: ReturnType<typeof buildThreadListV2Items>) =>
     layout.items.map((item) => item.thread.id);
+
+  it("places an active merge watch in Snoozed between executions, except during human input", () => {
+    const watch = decodePullRequestLink({
+      host: "github.com",
+      projectId: "project-1",
+      repository: "owner/repo",
+      number: 17,
+      url: "https://github.com/owner/repo/pull/17",
+      source: "agent",
+      linkedAt: NOW,
+      snapshot: {
+        state: "open",
+        title: "Change",
+        headBranch: "change",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt: null,
+        syncedAt: NOW,
+      },
+      stack: null,
+      watch: {
+        startedAt: NOW,
+        headSha: "abc",
+        failedChecks: [],
+        passed: true,
+        remarksThrough: NOW,
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+        until: "merged",
+      },
+    });
+    const waiting = makeThread({
+      id: ThreadId.make("merge-wait"),
+      title: "Merge wait",
+      pullRequests: [watch],
+    });
+    const layout = (thread: EnvironmentThreadShell) => build({ threads: [thread] });
+    expect(layout(waiting).snoozedCount).toBe(1);
+    expect(layout(waiting).nextSnoozeWakeAt).toBeNull();
+    expect(layout({ ...waiting, runtime: running }).workingCount).toBe(1);
+    expect(layout(waiting).snoozedCount).toBe(1);
+    expect(layout({ ...waiting, hasPendingUserInput: true }).items).toHaveLength(1);
+    expect(
+      layout({ ...waiting, pullRequests: [{ ...watch, watch: undefined }] }).snoozedCount,
+    ).toBe(0);
+  });
 
   it("folds unpinned working threads into a collapsed shelf", () => {
     const layout = build();

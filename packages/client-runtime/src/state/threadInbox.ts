@@ -25,12 +25,32 @@ export function isThreadWorking(thread: WorkingThreadInput): boolean {
   return (runtime.activityStartedAt ?? activeRun?.startedAt) != null;
 }
 
+export function inboxMergeWake(
+  thread: WorkingThreadInput &
+    Partial<Pick<EnvironmentThreadShell, "pullRequests" | "settledOverride" | "pinnedAt">>,
+) {
+  if (
+    isThreadWorking(thread) ||
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.pendingSubagentRequest != null ||
+    thread.hasActionableProposedPlan ||
+    thread.pinnedAt != null ||
+    thread.settledOverride === "settled"
+  )
+    return undefined;
+  return thread.pullRequests?.find(
+    (link) => link.watch?.until === "merged" && link.snapshot?.state === "open",
+  );
+}
+
 export function isInboxThreadSnoozed(
-  thread: WorkingThreadInput & Parameters<typeof effectiveSnoozed>[0],
+  thread: Parameters<typeof inboxMergeWake>[0] & Parameters<typeof effectiveSnoozed>[0],
   options: { readonly now: string; readonly workingShelfEnabled: boolean },
 ): boolean {
   return (
-    !(options.workingShelfEnabled && isThreadWorking(thread)) && effectiveSnoozed(thread, options)
+    !(options.workingShelfEnabled && isThreadWorking(thread)) &&
+    (effectiveSnoozed(thread, options) || inboxMergeWake(thread) !== undefined)
   );
 }
 
