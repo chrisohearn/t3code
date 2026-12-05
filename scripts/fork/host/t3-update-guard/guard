@@ -1274,15 +1274,48 @@ snapshot_admission_clear_stale_fence() {
   snapshot_fsync "$SNAPSHOT_ADMISSION_ROOT"
 }
 
+# Prints live, stale or nothing (unverifiable). A pid-only token comes from a server built before
+# tokens carried an incarnation; it is live only as the verified listener, or by kill -0 alone
+# when the caller has no verified listener ("0").
+snapshot_admission_token_state() {
+  local token="$1" listener="$2" pid has_boot has_ticks boot_id start_ticks current_boot_id current_start_ticks
+  pid=$(jq -er '.pid | select(type == "number")' "$token" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  has_boot=$(jq -r 'has("bootId")' "$token" 2>/dev/null) || return 1
+  has_ticks=$(jq -r 'has("startTicks")' "$token" 2>/dev/null) || return 1
+  if [[ "$has_boot" == false && "$has_ticks" == false ]]; then
+    if ! kill -0 "$pid" 2>/dev/null; then printf stale
+    elif [[ "$listener" == 0 || "$pid" == "$listener" ]]; then printf live
+    else printf stale
+    fi
+    return 0
+  fi
+  boot_id=$(jq -er '.bootId | select(type == "string" and test("^[a-fA-F0-9-]{36}$"))' "$token" 2>/dev/null) || return 1
+  start_ticks=$(jq -er '.startTicks | select(type == "string" and test("^[0-9]+$"))' "$token" 2>/dev/null) || return 1
+  [[ -r /proc/sys/kernel/random/boot_id ]] || return 1
+  IFS= read -r current_boot_id </proc/sys/kernel/random/boot_id || return 1
+  [[ "$current_boot_id" =~ ^[a-fA-F0-9-]{36}$ ]] || return 1
+  if [[ "$boot_id" == "$current_boot_id" ]] && kill -0 "$pid" 2>/dev/null; then
+    if ! current_start_ticks=$(snapshot_process_start_ticks "$pid"); then
+      kill -0 "$pid" 2>/dev/null && return 1
+      current_start_ticks=""
+    fi
+    if [[ "$current_start_ticks" == "$start_ticks" ]]; then
+      printf live
+      return 0
+    fi
+  fi
+  printf stale
+}
+
 snapshot_admission_active_count() {
-  local token pid count=0
+  local listener="$1" token state count=0
   local -a tokens=("$SNAPSHOT_ADMISSION_ACTIVE"/*.json)
   for token in "${tokens[@]}"; do
     [[ -e "$token" ]] || continue
     [[ -f "$token" && ! -L "$token" ]] || return 1
-    pid=$(jq -er '.pid | select(type == "number")' "$token" 2>/dev/null) || return 1
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-    if kill -0 "$pid" 2>/dev/null; then
+    state=$(snapshot_admission_token_state "$token" "$listener") || return 1
+    if [[ "$state" == live ]]; then
       count=$((count + 1))
     else
       rm -f -- "$token" || return 1
@@ -1341,7 +1374,7 @@ snapshot_admission_close() {
 
   deadline=$((SECONDS + 120))
   while true; do
-    count=$(snapshot_admission_active_count) || {
+    count=$(snapshot_admission_active_count "$listener") || {
       echo "snapshot: admitted command tokens could not be verified" >&2
       return 1
     }
