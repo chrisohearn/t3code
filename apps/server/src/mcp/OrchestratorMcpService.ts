@@ -1086,6 +1086,17 @@ function threadDetail(
     pendingRequestCount: projection.runtimeRequests.filter(
       (request) => request.status === "pending",
     ).length,
+    limitRecovery:
+      projection.thread.limitRecovery == null
+        ? null
+        : {
+            runId: projection.thread.limitRecovery.runId,
+            resetAt: projection.thread.limitRecovery.resetAt,
+            autoResume: projection.thread.limitRecovery.autoResume,
+            ...(projection.thread.limitRecovery.snooze === undefined
+              ? {}
+              : { snooze: projection.thread.limitRecovery.snooze }),
+          },
     archived: projection.thread.archivedAt !== null,
     ...threadSettlement(projection.thread),
     ...threadSnooze(shell, nowMs),

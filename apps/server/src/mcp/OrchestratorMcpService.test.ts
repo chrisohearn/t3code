@@ -6349,6 +6349,35 @@ describe("OrchestratorMcpService thread lookup", () => {
       }).pipe(Effect.provide(service(shells, sent)));
     });
 
+  it.effect("reports retained limit recovery alongside the thread revision", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const recovery = {
+        runId: RunId.make("limited-run"),
+        resetAt: "2099-01-01T00:00:00.000Z",
+        autoResume: true,
+        snooze: true,
+      };
+      const projection = idleThreadProjection(launched);
+      const read = yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* mcp.readThread(client, { threadId: launched.id });
+      }).pipe(
+        Effect.provide(
+          service([launched], sent, {
+            getThreadEventSequence: () => Effect.succeed(12),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                ...projection,
+                thread: { ...projection.thread, limitRecovery: recovery },
+              }),
+          }),
+        ),
+      );
+      expect(read).toMatchObject({ revision: 12, thread: { limitRecovery: recovery } });
+    }),
+  );
+
   it.effect("stamps authenticated outside and linked senders on sends and posts", () =>
     Effect.gen(function* () {
       const sent = yield* Ref.make(0);
