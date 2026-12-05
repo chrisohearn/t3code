@@ -66,6 +66,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
+import { runProtectedQualification } from "./ProtectedQualification.ts";
 import * as ScheduledTaskChanges from "./ScheduledTaskChanges.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -1627,6 +1628,16 @@ export const layer = Layer.effect(
               );
 
         const runSucceeded = result._tag === "Success";
+        if (runSucceeded && trigger === "scheduled" && active.threadId !== null) {
+          yield* runProtectedQualification(active, commandId, threadManagement).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Protected qualification occurrence deferred", {
+                taskId: active.id,
+                cause,
+              }),
+            ),
+          );
+        }
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
         // An accepted run keeps the previous run's status until its own outcome is known.
