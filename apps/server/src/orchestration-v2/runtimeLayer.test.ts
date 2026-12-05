@@ -9540,6 +9540,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               title: "Task acceptance: incomplete",
               toolName: "Task acceptance: incomplete",
               input: {},
+              output: {
+                ws9_task_outcome: {
+                  admission_id: "fixture",
+                  objective_id: "provider-task",
+                  objective_revision: 2,
+                  state: "incomplete",
+                },
+              },
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -9572,12 +9580,56 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const replay = yield* eventSink.commitCommand(stale);
       assert.deepEqual(replay.receipt, rejected.receipt);
       assert.deepEqual(replay.storedEvents, []);
+      const incomplete = projection.turnItems.find((item) => item.type === "dynamic_tool");
+      if (incomplete === undefined || incomplete.nativeItemRef === null) {
+        return yield* Effect.die(new Error("Task outcome missing."));
+      }
+      const unrelated = {
+        ...run,
+        id: RunId.make("incomplete-outcome-later-run"),
+        ordinal: run.ordinal + 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("incomplete-outcome-later-run"),
+            type: "run.created",
+            threadId,
+            runId: unrelated.id,
+            occurredAt: now,
+            payload: unrelated,
+          },
+          {
+            id: EventId.make("incomplete-outcome-later-card"),
+            type: "turn-item.updated",
+            threadId,
+            runId: unrelated.id,
+            occurredAt: now,
+            payload: {
+              ...incomplete,
+              id: TurnItemId.make("incomplete-outcome-later-card"),
+              runId: unrelated.id,
+              nativeItemRef: {
+                ...incomplete.nativeItemRef,
+                nativeId: "ws9-task-outcome-unrelated-admission",
+              },
+              title: "Task acceptance: complete",
+              toolName: "Task acceptance: complete",
+              output: undefined,
+            },
+          },
+        ],
+      });
+      const current = yield* orchestrator.getThreadProjection(threadId);
       const automatic = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
           threadId,
           commandId: CommandId.make("incomplete-auto-settle"),
-          snapshotAt: projection.thread.updatedAt,
+          snapshotAt: current.thread.updatedAt,
         })
         .pipe(Effect.exit);
       const explicit = yield* orchestrator
@@ -9590,6 +9642,82 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.equal(automatic._tag, "Failure");
       assert.equal(explicit._tag, "Failure");
       assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledOverride);
+
+      const covered = {
+        itemId: incomplete.id,
+        runId: run.id,
+        nativeId: "ws9-task-outcome-fixture",
+        updatedAt: DateTime.formatIso(incomplete.updatedAt),
+        objective: "enrolled-objective",
+        incompleteRevision: "first",
+        acceptedRevision: "second",
+        receiptRef: "accepted-revision-receipt",
+        providerObjective: { id: "provider-task", revision: 2 },
+      };
+      const reconcile = (attemptId: string, coverage: typeof covered) =>
+        Effect.gen(function* () {
+          return yield* orchestrator.reconcileManagedSettlement(
+            {
+              commandId: CommandId.make(attemptId),
+              threadId,
+              commandType: "thread.auto-settle",
+              environmentId: "local",
+              attemptId,
+              fenceId: attemptId,
+              expectedNativeRevision: String(yield* eventSink.latestSequence({ threadId })),
+              expectedRosterRevision: { source: 1, fingerprint: "roster" },
+              coveredIncompleteOutcomes: [coverage],
+            },
+            () => Effect.succeed(true),
+          );
+        });
+      const unrelatedCoverage = yield* reconcile("wrong-native-outcome", {
+        ...covered,
+        nativeId: "ws9-task-outcome-unrelated-admission",
+      });
+      assert.equal(unrelatedCoverage.status, "rejected");
+      const staleCoverage = yield* reconcile("stale-native-outcome", {
+        ...covered,
+        updatedAt: DateTime.formatIso(DateTime.add(incomplete.updatedAt, { seconds: 1 })),
+      });
+      assert.equal(staleCoverage.status, "rejected");
+      const wrongRevision = yield* reconcile("wrong-provider-revision", {
+        ...covered,
+        providerObjective: { id: "provider-task", revision: 1 },
+      });
+      assert.equal(wrongRevision.status, "rejected");
+      const accepted = yield* reconcile("covered-native-outcome", covered);
+      assert.equal(accepted.status, "accepted");
+      assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+      yield* orchestrator.dispatch({
+        type: "thread.unsettle",
+        commandId: CommandId.make("incomplete-later-reopened"),
+        threadId,
+        reason: "user",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("incomplete-later-outcome"),
+            type: "turn-item.updated",
+            threadId,
+            runId: unrelated.id,
+            occurredAt: now,
+            payload: {
+              ...incomplete,
+              id: TurnItemId.make("incomplete-later-outcome"),
+              runId: unrelated.id,
+              nativeItemRef: {
+                ...incomplete.nativeItemRef,
+                nativeId: "ws9-task-outcome-later-incomplete",
+              },
+            },
+          },
+        ],
+      });
+      const laterIncomplete = yield* reconcile("uncovered-later-incomplete", covered);
+      assert.equal(laterIncomplete.status, "rejected");
+      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
     }),
   );
 

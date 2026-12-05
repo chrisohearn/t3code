@@ -251,6 +251,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  hasUncoveredIncompleteOutcome,
   reconcileSettlementAttempt,
   type ManagedSettlementBinding,
   type ManagedSettlementReconciliation,
@@ -4817,6 +4818,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    coverage?: ManagedSettlementBinding["coveredIncompleteOutcomes"],
   ) {
     const thread = yield* projectionStore.getThread(command.threadId).pipe(
       Effect.mapError(
@@ -5116,15 +5118,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnItemStatuses: ["completed", "failed"],
       });
       // An ACP task outcome can report unfinished work even after its provider run has ended.
-      if (
-        taskOutcomes.some(
-          (item) =>
-            item.type === "dynamic_tool" &&
-            item.nativeItemRef?.driver === "acpRegistry" &&
-            item.nativeItemRef.nativeId?.startsWith("ws9-task-outcome-") &&
-            item.toolName === "Task acceptance: incomplete",
-        )
-      ) {
+      if (taskOutcomes.some((item) => hasUncoveredIncompleteOutcome(item, coverage))) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -17193,6 +17187,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchOnce = Effect.fn("orchestrationV2.dispatch.once")(function* (
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId>,
+    coverage?: ManagedSettlementBinding["coveredIncompleteOutcomes"],
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -17280,6 +17275,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
+          coverage,
         );
         break;
       }
@@ -17405,7 +17401,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interaction-mode.set":
       case "thread.model-selection.set":
       case "provider.switch":
-        yield* dispatchThreadMutation(command, events, effects);
+        yield* dispatchThreadMutation(command, events, effects, coverage);
         break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
@@ -17794,6 +17790,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
     managedSequence?: number,
+    coverage?: ManagedSettlementBinding["coveredIncompleteOutcomes"],
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -17853,7 +17850,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .latestSequence({ threadId: command.threadId })
             .pipe(mapDispatchError(command))
         : undefined);
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* dispatchOnce(command, sideChatIds, coverage).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -18774,7 +18771,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : { ...ids, type: binding.commandType };
         return yield* ServiceChangeAdmission.withAdmissionAt(
           config.baseDir,
-          dispatchWithReceiptEffect(command, [], undefined, expected),
+          dispatchWithReceiptEffect(
+            command,
+            [],
+            undefined,
+            expected,
+            binding.coveredIncompleteOutcomes,
+          ),
         );
       }),
     }).pipe(
