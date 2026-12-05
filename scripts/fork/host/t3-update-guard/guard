@@ -59,6 +59,7 @@ TRUSTED_REPOS="chrisohearn/t3code"
 # Release tags that count as server builds.
 TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-(preview|nightly)\.[0-9]{8}\.[0-9]+)?$'
 PLATFORM="linux-x64"
+if [[ "$(uname -m)" == aarch64 ]]; then PLATFORM="linux-arm64"; fi
 HEALTH_WAIT_SECONDS=180
 # shellcheck disable=SC1090
 [[ -r "$CONFIG" ]] && . "$CONFIG"
@@ -69,8 +70,31 @@ mkdir -p "$GUARD_STATE/trusted" "$GUARD_STATE/healthy" "$GUARD_STATE/bad" 2>/dev
 systemctl() { timeout --kill-after=2 15 /usr/bin/systemctl "$@" 6>&- 7>&-; }
 manager_ready() { systemctl --user show-environment >/dev/null 2>&1; }
 AUTO_HOLD="$GUARD_STATE/automatic-updates-held"
+AUTO_HOLD_LOCK="$GUARD_STATE/automatic-updates-held.lock"
+hold_lock() {
+  exec {AUTO_HOLD_LOCK_FD}>>"$AUTO_HOLD_LOCK"
+  flock -w 10 "$AUTO_HOLD_LOCK_FD" || {
+    exec {AUTO_HOLD_LOCK_FD}>&-
+    unset AUTO_HOLD_LOCK_FD
+    return 1
+  }
+}
+hold_unlock() {
+  flock -u "$AUTO_HOLD_LOCK_FD"
+  exec {AUTO_HOLD_LOCK_FD}>&-
+  unset AUTO_HOLD_LOCK_FD
+}
+write_hold() {
+  local line="$1" tmp rc=0
+  hold_lock || { log "automatic-updates hold lock unavailable; could not record hold"; return 1; }
+  tmp=$(mktemp "$GUARD_STATE/.automatic-updates-held.XXXXXX") || { hold_unlock; return 1; }
+  printf '%s\n' "$line" >"$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$AUTO_HOLD" || rc=$?
+  rm -f -- "$tmp"
+  hold_unlock
+  return "$rc"
+}
 hold_updates() {
-  printf '%s %s\n' "$(date -Is)" "$*" >"$AUTO_HOLD"
+  write_hold "$(date -Is) $*" || return 1
   log "automatic updates held: $*"
   # Written to disk at once, with no lock to wait on, so it never delays the recovery start that
   # usually follows a hold and survives a killed update. It joins the queue when cmd_update
@@ -78,6 +102,43 @@ hold_updates() {
   printf '%s %s\n' "$(date -Is)" "automatic updates held: $*" >>"$REPORTS_DEFERRED"
   # So the "serving again" line follows, even when the build recovers inside cmd_update.
   [[ -e "$OUTAGE" ]] && touch "$GUARD_STATE/outage-reported"
+  return 0
+}
+hold_health_recovery() {
+  local version="$1" reason="$2"
+  write_hold "$(date -Is) health-recovery $version $reason" || return 1
+  log "automatic health-recovery hold: $version $reason"
+  printf '%s %s\n' "$(date -Is)" "automatic health-recovery hold: $version $reason" >>"$REPORTS_DEFERRED"
+  [[ -e "$OUTAGE" ]] && touch "$GUARD_STATE/outage-reported"
+  return 0
+}
+reconcile_health_recovery_hold() {
+  local stamp kind version reason current serving uptime archived original_identity current_identity
+  [[ -r "$AUTO_HOLD" ]] || return 1
+  hold_lock || return 1
+  [[ -f "$AUTO_HOLD" && ! -L "$AUTO_HOLD" ]] || { hold_unlock; return 1; }
+  original_identity=$(stat -c '%d:%i:%s:%Y:%Z' "$AUTO_HOLD") || { hold_unlock; return 1; }
+  read -r stamp kind version reason <"$AUTO_HOLD" || { hold_unlock; return 1; }
+  hold_unlock
+  [[ "$kind" == health-recovery && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(preview|nightly)\.[0-9]{8}\.[0-9]+)?$ ]] || return 1
+  manager_ready || return 1
+  current=$(active_version) || return 1
+  [[ "$current" == "$version" ]] || return 1
+  serving=$(service_version) || return 1
+  [[ "$serving" == "$version" ]] || return 1
+  uptime=$(service_uptime) || return 1
+  [[ "$uptime" =~ ^[0-9]+$ ]] && (( uptime >= 60 )) || return 1
+  is_trusted "$version" || return 1
+  is_bad "$version" && return 1
+  archived="$AUTO_HOLD.cleared-recovered-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  hold_lock || return 1
+  [[ -f "$AUTO_HOLD" && ! -L "$AUTO_HOLD" ]] || { hold_unlock; return 1; }
+  current_identity=$(stat -c '%d:%i:%s:%Y:%Z' "$AUTO_HOLD") || { hold_unlock; return 1; }
+  [[ "$current_identity" == "$original_identity" ]] || { hold_unlock; return 1; }
+  mv -n -- "$AUTO_HOLD" "$archived" || { hold_unlock; return 1; }
+  hold_unlock
+  [[ ! -e "$AUTO_HOLD" && -f "$archived" ]] || return 1
+  log "automatic health-recovery hold cleared: $version serves from $UNIT for ${uptime}s; archived as $(basename "$archived")"
   return 0
 }
 report_deferred() {
@@ -910,10 +971,59 @@ wait_for_continuations() {
 
 SNAPSHOTS="$T3HOME/runtime/guard-db-snapshots"
 
+# Preserve the exact failing copy stage for recovery. A failed capture is evidence: keep its
+# private directory and record the source identity before returning to the caller.
+snapshot_copy_failure() {
+  local dir="$1" stage="$2" source="$3" exit_code="$4" base source_identity receipt tmp
+  base=$(basename -- "$source")
+  source_identity=$(stat -c '{"device":%d,"inode":%i,"sizeBytes":%s,"mtimeEpoch":%Y}' -- "$source" 2>/dev/null) || source_identity='null'
+  receipt="$dir/snapshot-copy-failure.json"
+  tmp=$(mktemp "$dir/.snapshot-copy-failure.XXXXXX" 2>/dev/null) || tmp=""
+  if [[ -n "$tmp" ]]; then
+    jq -cn --arg stage "$stage" --arg basename "$base" --arg path "$source" \
+      --argjson exitCode "$exit_code" --argjson sourceIdentity "$source_identity" \
+      --arg failedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '{schemaVersion:1,status:"failed",stage:$stage,basename:$basename,sourcePath:$path,exitCode:$exitCode,sourceIdentity:$sourceIdentity,failedAt:$failedAt}' \
+      >"$tmp" && chmod 600 "$tmp" && snapshot_fsync "$tmp" && mv -f -- "$tmp" "$receipt" && snapshot_fsync "$dir" || rm -f -- "$tmp"
+  fi
+  log "snapshot: stage=$stage file=$base exit=$exit_code sourceIdentity=$source_identity retained=$dir"
+  printf 'snapshot: %s failed for %s (exit %s); retained diagnostic directory %s\n' \
+    "$stage" "$base" "$exit_code" "$dir" >&2
+}
+
+# Probe reflink support and the real destination filesystem before stopping the service. The
+# test file is an immediate reflink of the live database; it shares blocks and is removed before
+# returning. This catches an unsupported destination without discovering it during the outage.
+snapshot_preflight_reflink() {
+  local probe_dir probe_file rc
+  [[ -f "$DB" && ! -L "$DB" ]] || { echo "snapshot preflight: primary database is missing or unsafe" >&2; return 1; }
+  mkdir -p "$SNAPSHOTS" && chmod 700 "$SNAPSHOTS" || {
+    echo "snapshot preflight: could not prepare destination $SNAPSHOTS" >&2
+    return 1
+  }
+  probe_dir=$(mktemp -d "$SNAPSHOTS/.reflink-preflight.XXXXXX") || {
+    echo "snapshot preflight: could not create a private probe directory under $SNAPSHOTS" >&2
+    return 1
+  }
+  probe_file="$probe_dir/$(basename "$DB")"
+  if cp --reflink=always -p -- "$DB" "$probe_file"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  rm -f -- "$probe_file" || rc=1
+  rmdir -- "$probe_dir" || rc=1
+  if (( rc != 0 )); then
+    log "snapshot preflight: reflink to $SNAPSHOTS failed (exit $rc)"
+    echo "snapshot preflight: reflink to $SNAPSHOTS failed (exit $rc); service was not stopped" >&2
+    return 1
+  fi
+}
+
 # Copy-on-write snapshot of the databases (btrfs reflink: instant, shares blocks). The service
 # must be stopped so the copy is consistent. Prints the snapshot directory.
 snapshot_db() {
-  local label="$1" retain_all="${2:-}" requested_dir="${3:-}" skip_compare="${4:-}" dir f copied=0
+  local label="$1" retain_all="${2:-}" requested_dir="${3:-}" skip_compare="${4:-}" dir f copied=0 rc stage
   local created_dir=0
   [[ "$label" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || return 1
   [[ -f "$DB" && ! -L "$DB" ]] || return 1
@@ -927,7 +1037,14 @@ snapshot_db() {
     # operation's private directory while the service is confirmed down.
     for f in "$dir"/*; do
       [[ -e "$f" ]] || continue
-      [[ -f "$f" && ! -L "$f" && "$(basename "$f")" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite(-wal|-shm)?$ ]] || return 1
+      [[ -f "$f" && ! -L "$f" && ( "$(basename "$f")" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite(-wal|-shm)?$ || "$(basename "$f")" == snapshot-copy-failure.json ) ]] || return 1
+      if [[ "$(basename "$f")" == snapshot-copy-failure.json ]]; then
+        local failure_archive_dir="$GUARD_STATE/snapshot-receipts" failure_archive
+        mkdir -p "$failure_archive_dir" && chmod 700 "$failure_archive_dir" || return 1
+        failure_archive="$failure_archive_dir/copy-failure-$(date -u +%Y%m%dT%H%M%S)-$$.json"
+        mv -- "$f" "$failure_archive" && snapshot_fsync "$failure_archive" "$failure_archive_dir" || return 1
+        continue
+      fi
       rm -f -- "$f" || return 1
     done
   else
@@ -938,19 +1055,38 @@ snapshot_db() {
   fi
   for f in "$T3HOME"/userdata/*.sqlite "$T3HOME"/userdata/*.sqlite-wal "$T3HOME"/userdata/*.sqlite-shm; do
     [[ -e "$f" ]] || continue
-    [[ -f "$f" && ! -L "$f" ]] || { [[ "$created_dir" == 0 ]] || rm -rf "$dir"; return 1; }
-    cp --reflink=always -p "$f" "$dir/" && \
-      { [[ "$skip_compare" == skip-compare ]] || cmp -s "$f" "$dir/$(basename "$f")"; } || {
-      [[ "$created_dir" == 0 ]] || rm -rf "$dir"
+    if [[ ! -f "$f" || -L "$f" ]]; then
+      snapshot_copy_failure "$dir" source-validation "$f" 1
       return 1
-    }
+    fi
+    if cp --reflink=always -p -- "$f" "$dir/"; then rc=0; else rc=$?; fi
+    if (( rc != 0 )); then
+      snapshot_copy_failure "$dir" copy "$f" "$rc"
+      return 1
+    fi
+    if [[ "$skip_compare" != skip-compare ]]; then
+      if cmp -s -- "$f" "$dir/$(basename "$f")"; then rc=0; else rc=$?; fi
+      if (( rc != 0 )); then
+        stage=compare-io
+        (( rc == 1 )) && stage=compare-different
+        snapshot_copy_failure "$dir" "$stage" "$f" "$rc"
+        return 1
+      fi
+    fi
     copied=$((copied + 1))
   done
-  (( copied > 0 )) || { [[ "$created_dir" == 0 ]] || rm -rf "$dir"; return 1; }
+  if (( copied == 0 )); then
+    snapshot_copy_failure "$dir" no-database-files "$DB" 1
+    return 1
+  fi
   if [[ "$skip_compare" == skip-compare ]]; then
     local files=()
     for f in "$dir"/*; do [[ -f "$f" && ! -L "$f" ]] && files+=("$f"); done
-    snapshot_fsync "${files[@]}" "$dir" "$SNAPSHOTS" || return 1
+    if snapshot_fsync "${files[@]}" "$dir" "$SNAPSHOTS"; then rc=0; else rc=$?; fi
+    if (( rc != 0 )); then
+      snapshot_copy_failure "$dir" fsync "$DB" "$rc"
+      return 1
+    fi
   fi
   # Keep the newest three.
   if [[ "$retain_all" != retain-all ]]; then
@@ -1547,6 +1683,39 @@ snapshot_receipt_set_manifest() {
   write_snapshot_receipt "$receipt" "$updated"
 }
 
+# Ordinary updates already hold the service-change lock and have their own bounded idle/force
+# gate. Reuse snapshot_db's stopped-service reflink + fsync capture, then record a durable copy
+# receipt. Hashes are added only after the newly installed service has restarted and passed its
+# serving check, so the large database is not read twice while it is down.
+snapshot_update_receipt_create() {
+  local receipt="$1" snapshot="$2" target="$3" file name source_identity snapshot_identity files='[]' json
+  for file in "$snapshot"/*; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    name=$(basename -- "$file")
+    source_identity=$(stat -c '{"device":%d,"inode":%i,"sizeBytes":%s,"mtimeEpoch":%Y}' -- "$T3HOME/userdata/$name") || return 1
+    snapshot_identity=$(stat -c '{"device":%d,"inode":%i,"sizeBytes":%s,"mtimeEpoch":%Y}' -- "$file") || return 1
+    files=$(jq -cn --argjson old "$files" --arg name "$name" \
+      --argjson source "$source_identity" --argjson copy "$snapshot_identity" \
+      '$old + [{name:$name,sourceIdentity:$source,snapshotIdentity:$copy}]') || return 1
+  done
+  [[ "$(jq -r 'length' <<<"$files")" =~ ^[1-9][0-9]*$ ]] || return 1
+  json=$(jq -cn --arg target "$target" --arg unit "$UNIT" --arg snapshot "$snapshot" \
+    --arg capturedAt "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" --argjson files "$files" \
+    '{schemaVersion:1,captureType:"ordinary-update",status:"copied",targetVersion:$target,unit:$unit,snapshotPath:$snapshot,copiedAt:$capturedAt,files:$files}') || return 1
+  write_snapshot_receipt "$receipt" "$json"
+}
+
+snapshot_update_receipt_finalize() {
+  local receipt="$1" snapshot="$2" serving_version="$3" restart_at="$4" files updated
+  [[ -f "$receipt" && ! -L "$receipt" && "$(jq -r '.status' "$receipt" 2>/dev/null)" == copied ]] || return 1
+  files=$(snapshot_manifest "$snapshot") || return 1
+  updated=$(jq -c --arg servingVersion "$serving_version" --arg servingAt "$restart_at" \
+    --argjson hashes "$files" \
+    '.status="captured" | .verifiedAfterRestart={servingVersion:$servingVersion,servingAt:$servingAt} | .files=[.files[] as $original | ($hashes[] | select(.name == $original.name)) as $hash | $original + {sha256:$hash.sha256,sizeBytes:$hash.sizeBytes}]' \
+    "$receipt") || return 1
+  write_snapshot_receipt "$receipt" "$updated"
+}
+
 cmd_snapshot_impl() {
   local operation="" point="" label label_length receipt_dir receipt status version identity
   local stopped_invocation stopped_pid stopped_listener_pid listener_pid identity_listener_pid
@@ -1841,6 +2010,7 @@ cmd_snapshot() {
 # Install the newest trusted release (or $1), verify it serves, roll back if not.
 cmd_update() {
   local now_flag="" target="" cur latest runs sha blockers="" forced="" hang deferred_epoch=""
+  local snapshot_receipt_dir snapshot_receipt operation snapshot_files
   while (( $# )); do
     case "$1" in
       --now) now_flag=1 ;;
@@ -1853,8 +2023,10 @@ cmd_update() {
   # version / --now calls remain possible, but still require a responsive manager.
   late_canary
   if [[ -z "$target$now_flag" && -f "$AUTO_HOLD" ]]; then
-    echo "Automatic updates held: $(cat "$AUTO_HOLD"). Review before a manual update."
-    return 0
+    if ! reconcile_health_recovery_hold; then
+      echo "Automatic updates held: $(cat "$AUTO_HOLD"). Review before a manual update."
+      return 0
+    fi
   fi
   if ! manager_ready; then
     hold_updates "user service manager unavailable; no service stop or install attempted"
@@ -1876,7 +2048,7 @@ cmd_update() {
     rm -f "$GUARD_STATE/deferred" "$GUARD_STATE/deferred-since"
     # The port can answer from another process; the managed unit itself must be up.
     if [[ "$(service_version)" != "$cur" ]] || ! service_uptime >/dev/null; then
-      hold_updates "selected newest build $cur is not serving from $UNIT; recovery required"
+      hold_health_recovery "$cur" "selected newest build is not serving from $UNIT; recovery required"
       log "update: refusing to report success for an unhealthy selected build"
       return 1
     fi
@@ -1889,7 +2061,7 @@ cmd_update() {
         echo "Already on $cur and serving."
         return 0
       fi
-      hold_updates "selected build $cur is not serving from $UNIT; recovery required"
+      hold_health_recovery "$cur" "selected build is not serving from $UNIT; recovery required"
       return 1
     fi
     exec 9>>"$LOCK"
@@ -1988,6 +2160,10 @@ cmd_update() {
     kernel_defer "$hang"
     return
   fi
+  if ! snapshot_preflight_reflink; then
+    hold_updates "snapshot destination reflink preflight failed before stopping the service; update to $latest aborted"
+    return 1
+  fi
   record_pre_restart
 
   log "update: $cur -> $latest"
@@ -2002,10 +2178,24 @@ cmd_update() {
   if wait_inactive; then
     outage_begin "update $cur -> $latest"
     t0=$(date +%s)
-    if ! snap=$(snapshot_db "before-$latest"); then
+    operation="update-$(date -u +%s)-$$"
+    snapshot_receipt_dir="$GUARD_STATE/snapshot-receipts"
+    if ! mkdir -p "$snapshot_receipt_dir" || ! chmod 700 "$snapshot_receipt_dir" || \
+      ! snapshot_fsync "$snapshot_receipt_dir" "$GUARD_STATE"; then
+      hold_updates "could not prepare a durable snapshot receipt before updating $latest; restarting $cur"
+      restart_on "$cur" || report "restart on $cur failed after snapshot-receipt preparation failed; manual recovery required"
+      return 1
+    fi
+    snapshot_receipt="$snapshot_receipt_dir/$operation.json"
+    if ! snap=$(snapshot_db "before-$latest" retain-all "" skip-compare); then
       hold_updates "database snapshot before $latest failed after the service stopped; update aborted, restarting $cur"
       restart_on "$cur" ||
         report "restart on $cur failed after a failed snapshot before $latest; manual recovery required"
+      return 1
+    fi
+    if ! snapshot_update_receipt_create "$snapshot_receipt" "$snap" "$latest"; then
+      hold_updates "database snapshot before $latest copied but its durable receipt failed; update aborted, restarting $cur"
+      restart_on "$cur" || report "restart on $cur failed after snapshot receipt failed; manual recovery required"
       return 1
     fi
     log "snapshot $snap ($(( $(date +%s) - t0 )) s)"
@@ -2046,6 +2236,12 @@ cmd_update() {
       outage_end "$latest"
       # Few sessions open on an idle server, so keep checking on later timer ticks.
       printf '%s %s\n' "$latest" "$restart_at" >"$GUARD_STATE/canary-pending"
+      if ! snapshot_update_receipt_finalize "$snapshot_receipt" "$snap" "$latest" "$restart_at"; then
+        hold_updates "update to $latest is serving, but the retained pre-update snapshot could not be hashed and finalized"
+        log "update: $latest serves, but snapshot receipt finalization failed; automatic updates remain held"
+        report "$latest is serving, but its pre-update snapshot receipt could not be finalized; automatic updates are held for review"
+        return 1
+      fi
       local recovered
       recovered=$(recovery_summary)
       if [[ -n "$recovered" ]]; then
@@ -2157,9 +2353,11 @@ kernel_defer() {
 cmd_resume() {
   exec 9>>"$LOCK"
   flock -w 30 9 || { echo "A service change holds $LOCK; try again shortly." >&2; return 1; }
-  [[ -f "$AUTO_HOLD" ]] || { echo "No automatic-updates hold."; return 0; }
+  hold_lock || { echo "The automatic-updates hold lock is busy; try again shortly." >&2; return 1; }
+  [[ -f "$AUTO_HOLD" ]] || { hold_unlock; echo "No automatic-updates hold."; return 0; }
   local kept="$AUTO_HOLD.cleared-$(date -u +%Y%m%dT%H%M%SZ)"
-  mv -f "$AUTO_HOLD" "$kept" || return 1
+  mv -f "$AUTO_HOLD" "$kept" || { hold_unlock; return 1; }
+  hold_unlock
   log "automatic updates resumed by hand; hold kept as $(basename "$kept")"
   echo "Automatic updates resumed. The hold was: $(cat "$kept")"
 }
