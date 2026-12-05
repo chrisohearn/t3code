@@ -1,4 +1,5 @@
 import { OrchestratorMcpFailure, type ServerSettings } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -62,6 +63,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       const snapshot = yield* resources.read;
       return {
         ...snapshot,
+        observedAt: yield* Clock.currentTimeMillis,
         environmentId: descriptor.environmentId,
         platform: descriptor.platform,
         memoryPressure: snapshot.memoryPressure ?? {

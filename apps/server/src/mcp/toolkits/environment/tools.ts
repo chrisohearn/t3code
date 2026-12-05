@@ -77,6 +77,7 @@ const HostResourcesReadTool = Tool.make("t3_host_resources_read", {
   parameters: Schema.Struct({ environmentId: OrchestratorMcpEnvironmentTarget }),
   success: Schema.Struct({
     ...HostResourcesSnapshot.fields,
+    observedAt: HostResourcesSnapshot.fields.sampledAt,
     environmentId: ExecutionEnvironmentDescriptor.fields.environmentId,
     platform: ExecutionEnvironmentDescriptor.fields.platform,
     memoryPressure: HostMemoryPressure,
