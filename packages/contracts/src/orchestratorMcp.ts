@@ -537,6 +537,8 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
+  queueHeld: Schema.optional(Schema.Boolean),
+  snoozeDeferred: Schema.optional(Schema.Boolean),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
@@ -711,6 +713,8 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   runId: RunId,
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
+  queueHeld: Schema.optional(Schema.Boolean),
+  snoozeDeferred: Schema.optional(Schema.Boolean),
   delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
   /** Set when the queued message is held: it starts only after the thread is unfrozen or resumed. */
   held: Schema.optional(Schema.Literal(true)),

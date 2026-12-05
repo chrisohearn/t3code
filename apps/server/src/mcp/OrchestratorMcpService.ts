@@ -1133,6 +1133,9 @@ function threadRun(
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
+    ...(run.status === "queued"
+      ? { queueHeld: run.queueHeld === true, snoozeDeferred: run.snoozeDeferred === true }
+      : {}),
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
     executedModel: runExecutedModel(projection, run),
@@ -4292,6 +4295,12 @@ const make = Effect.gen(function* () {
         runId: result.run.id,
         ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
         status: result.run.status,
+        ...(result.run.status === "queued"
+          ? {
+              queueHeld: result.run.queueHeld === true,
+              snoozeDeferred: result.run.snoozeDeferred === true,
+            }
+          : {}),
         delivery: result.delivery,
         ...(result.run.queueHeld === true ? { held: true as const } : {}),
         ...(target.thread.frozen == null ? {} : { frozen: true as const }),

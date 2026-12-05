@@ -16,7 +16,16 @@ function thread(id: string, working: boolean) {
     environmentId,
     createdAt: "2026-06-01T00:00:00.000Z",
     unsettledAt: null,
-    latestRun: null,
+    latestRun: working
+      ? {
+          runId: RunId.make(id),
+          status: "running" as const,
+          requestedAt: "2026-06-01T00:00:00.000Z",
+          startedAt: "2026-06-01T00:00:00.000Z",
+          completedAt: null,
+          assistantMessageId: null,
+        }
+      : null,
     hasActionableProposedPlan: false,
     hasPendingApprovals: false,
     hasPendingUserInput: false,
@@ -24,7 +33,7 @@ function thread(id: string, working: boolean) {
     runtime: working
       ? {
           status: "running" as const,
-          activeRunId: null,
+          activeRunId: RunId.make(id),
           providerInstanceId: ProviderInstanceId.make("codex"),
           providerName: "Codex",
           lastError: null,
@@ -33,6 +42,18 @@ function thread(id: string, working: boolean) {
       : null,
   };
 }
+
+it("requires execution or preparation for Working", () => {
+  const running = thread("a", true);
+  expect(isThreadWorking(running)).toBe(true);
+  for (const status of ["idle", "waiting", "queued"] as const) {
+    expect(isThreadWorking({ ...running, runtime: { ...running.runtime!, status } })).toBe(false);
+  }
+  expect(isThreadWorking({ ...running, latestRun: null })).toBe(false);
+  expect(
+    isThreadWorking({ ...running, latestRun: { ...running.latestRun!, turnEnded: true } }),
+  ).toBe(false);
+});
 
 describe("createInboxReturnTracker", () => {
   beforeEach(() => {
@@ -176,7 +197,11 @@ describe("createInboxReturnTracker", () => {
         assistantMessageId: null,
       },
     };
-    const active = { ...thread("a", true), ...retained };
+    const active = {
+      ...thread("a", true),
+      snoozedAt: retained.snoozedAt,
+      snoozedUntil: retained.snoozedUntil,
+    };
     const finished = { ...thread("a", false), ...retained };
     tracker.observe([active]);
     tracker.observe([finished]);

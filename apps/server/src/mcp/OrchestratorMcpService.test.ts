@@ -6592,7 +6592,7 @@ describe("OrchestratorMcpService thread lookup", () => {
                   run: {
                     id: RunId.make("run:held"),
                     status: "queued",
-                    ...(input.respectSnooze ? { snoozeDeferred: true } : {}),
+                    ...(input.respectSnooze ? { snoozeDeferred: true, queueHeld: true } : {}),
                   },
                 } as never;
               }),
@@ -6611,6 +6611,14 @@ describe("OrchestratorMcpService thread lookup", () => {
       for (const result of results) {
         expect(result.snoozedUntil).toBe("2099-01-01T00:00:00.000Z");
       }
+      expect(held).toMatchObject({
+        runId: "run:held",
+        status: "queued",
+        queueHeld: true,
+        snoozeDeferred: true,
+      });
+      expect(posted).not.toHaveProperty("snoozeDeferred");
+      expect(woke).toMatchObject({ queueHeld: false, snoozeDeferred: false });
       expect(held!.warning).toContain("waits, held, until it wakes");
       expect(posted!.warning).toContain("stays snoozed");
       expect(woke!.warning).toContain("ended the snooze");
