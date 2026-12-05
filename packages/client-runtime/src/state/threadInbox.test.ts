@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   createInboxReturnTracker,
+  isInboxThreadSnoozed,
   isThreadWorking,
   sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
@@ -53,6 +54,20 @@ it("requires execution or preparation for Working", () => {
   expect(
     isThreadWorking({ ...running, latestRun: { ...running.latestRun!, turnEnded: true } }),
   ).toBe(false);
+});
+
+it("shows executing work before a retained snooze and restores the snoozed shelf after it ends", () => {
+  const retained = { snoozedUntil: "2026-06-02T00:00:00Z" };
+  const options = { now: "2026-06-01T00:01:00Z", workingShelfEnabled: true };
+  const running = { ...thread("a", true), ...retained };
+  expect(isInboxThreadSnoozed(running, options)).toBe(false);
+  expect(isInboxThreadSnoozed({ ...thread("a", false), ...retained }, options)).toBe(true);
+  expect(
+    isInboxThreadSnoozed(
+      { ...running, runtime: { ...running.runtime!, status: "queued" } },
+      options,
+    ),
+  ).toBe(true);
 });
 
 describe("createInboxReturnTracker", () => {
