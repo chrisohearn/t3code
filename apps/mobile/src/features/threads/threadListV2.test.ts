@@ -1804,6 +1804,39 @@ describe("Working section beta", () => {
     ).toBe(0);
   });
 
+  it("places a failed run with an armed native recovery under its exact wake", () => {
+    const runId = RunId.make("run:limited");
+    const resetAt = "2026-06-02T01:00:00.000Z";
+    const failed = makeThread({
+      id: ThreadId.make("retry"),
+      title: "Retry",
+      snoozedAt: "2026-06-01T23:50:00.000Z",
+      snoozedUntil: resetAt,
+      runtime: {
+        ...running,
+        activeRunId: null,
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        usageLimitResetAt: resetAt,
+        updatedAt: NOW,
+      },
+      latestRun: {
+        runId,
+        status: "failed",
+        requestedAt: "2026-06-01T23:55:00.000Z",
+        startedAt: "2026-06-01T23:55:00.000Z",
+        completedAt: NOW,
+        assistantMessageId: null,
+      },
+      limitRecovery: { runId, resetAt, autoResume: true },
+    });
+    const layout = (thread: EnvironmentThreadShell) => build({ threads: [thread] });
+    expect(layout(failed).nextSnoozeWakeAt).toBe(resetAt);
+    expect(layout(failed).snoozedCount).toBe(1);
+    expect(layout({ ...failed, limitRecovery: null }).snoozedCount).toBe(0);
+    expect(layout({ ...failed, hasPendingUserInput: true }).snoozedCount).toBe(0);
+  });
+
   it("folds unpinned working threads into a collapsed shelf", () => {
     const layout = build();
     expect(ids(layout)).toEqual([

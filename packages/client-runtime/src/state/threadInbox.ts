@@ -44,13 +44,47 @@ export function inboxMergeWake(
   );
 }
 
+type InboxSnoozeInput = Parameters<typeof inboxMergeWake>[0] &
+  Parameters<typeof effectiveSnoozed>[0] &
+  Partial<Pick<EnvironmentThreadShell, "limitRecovery" | "archivedAt">>;
+
+function hasArmedRecoveryWake(thread: InboxSnoozeInput, now: string): boolean {
+  const recovery = thread.limitRecovery;
+  const run = thread.latestRun;
+  if (
+    recovery?.autoResume !== true ||
+    thread.archivedAt != null ||
+    thread.settledOverride === "settled" ||
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.pendingSubagentRequest != null ||
+    (thread.pendingGuestMessageCount ?? 0) > 0 ||
+    thread.runtime?.activeRunId != null ||
+    thread.runtime?.lastErrorClass !== "usage_limit" ||
+    run?.status !== "failed" ||
+    recovery.runId !== run.runId ||
+    recovery.resetAt !== thread.runtime.usageLimitResetAt
+  )
+    return false;
+
+  const reset = Date.parse(recovery.resetAt);
+  return (
+    reset > Date.parse(now) &&
+    reset > Date.parse(run.completedAt ?? thread.runtime.updatedAt) &&
+    thread.snoozedUntil != null &&
+    Date.parse(thread.snoozedUntil) === reset
+  );
+}
+
 export function isInboxThreadSnoozed(
-  thread: Parameters<typeof inboxMergeWake>[0] & Parameters<typeof effectiveSnoozed>[0],
+  thread: InboxSnoozeInput,
   options: { readonly now: string; readonly workingShelfEnabled: boolean },
 ): boolean {
   return (
     !(options.workingShelfEnabled && isThreadWorking(thread)) &&
-    (effectiveSnoozed(thread, options) || inboxMergeWake(thread) !== undefined)
+    (effectiveSnoozed(thread, options) ||
+      hasArmedRecoveryWake(thread, options.now) ||
+      inboxMergeWake(thread) !== undefined)
   );
 }
 

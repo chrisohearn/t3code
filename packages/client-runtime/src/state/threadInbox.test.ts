@@ -70,6 +70,45 @@ it("shows executing work before a retained snooze and restores the snoozed shelf
   ).toBe(true);
 });
 
+it("keeps an exact native usage-limit wake visible after a failed turn", () => {
+  const failedAt = "2026-06-01T00:10:00.000Z";
+  const resetAt = "2026-06-01T01:00:00.000Z";
+  const prior = thread("retry", true);
+  const failed = {
+    ...prior,
+    snoozedAt: "2026-06-01T00:05:00.000Z",
+    snoozedUntil: resetAt,
+    latestRun: { ...prior.latestRun!, status: "failed" as const, completedAt: failedAt },
+    runtime: {
+      ...prior.runtime!,
+      status: "failed" as const,
+      activeRunId: null,
+      lastErrorClass: "usage_limit" as const,
+      usageLimitResetAt: resetAt,
+      updatedAt: failedAt,
+    },
+  };
+  const options = { now: "2026-06-01T00:15:00.000Z", workingShelfEnabled: true };
+  const armed = { runId: prior.latestRun!.runId, resetAt, autoResume: true };
+  expect(isInboxThreadSnoozed(failed, options)).toBe(false);
+  expect(isInboxThreadSnoozed({ ...failed, limitRecovery: armed }, options)).toBe(true);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: { ...armed, autoResume: false } }, options),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed(
+      { ...failed, limitRecovery: { ...armed, runId: RunId.make("earlier") } },
+      options,
+    ),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: armed, hasPendingUserInput: true }, options),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: armed }, { ...options, now: resetAt }),
+  ).toBe(false);
+});
+
 describe("createInboxReturnTracker", () => {
   beforeEach(() => {
     vi.useFakeTimers();
