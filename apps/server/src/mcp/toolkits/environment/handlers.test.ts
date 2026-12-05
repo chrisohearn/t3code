@@ -1,3 +1,6 @@
+import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
+import * as TestClock from "effect/testing/TestClock";
+import * as Clock from "effect/Clock";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -107,3 +110,69 @@ it("keeps agent feedback out of the preferences agents read and write", () => {
     Object.keys(EnvironmentToolkit.tools.t3_environment_preferences_update.parametersSchema.fields),
   ).not.toContain("agentFeedback");
 });
+
+it.effect.each([
+  { os: "linux", arch: "arm64", pressure: { status: "available", someAvg10: 1, fullAvg10: 0 } },
+  { os: "windows", arch: "x64", pressure: { status: "unsupported" } },
+] as const)("reports cached sample age on $os/$arch", ({ os, arch, pressure }) =>
+  Effect.gen(function* () {
+    const sampledAt = yield* Clock.currentTimeMillis;
+    const sample = {
+      sampledAt,
+      cpuUtilization: 0.5,
+      cpuCount: 4,
+      availableMemoryBytes: 1024,
+      totalMemoryBytes: 4096,
+      memoryPressure: pressure,
+    };
+    const dependencies = Layer.mergeAll(
+      ThreadCommandExecutor.layer,
+      Layer.mock(ThreadManagement.ThreadManagementService)({}),
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId,
+        requestNamespace: "client:resources",
+        thread: undefined,
+        client: { sessionId: "test", label: "Test", access: "read-only" },
+        capabilities: new Set(["orchestration" as const]),
+        issuedAt: 0,
+      }),
+      Layer.mock(Environment.ServerEnvironment)({
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Test",
+          platform: { os, arch },
+          serverVersion: "0.0.0",
+          capabilities: { repositoryIdentity: false },
+        }),
+      }),
+      Layer.mock(Settings.ServerSettingsService)({}),
+      Layer.mock(HostResources.HostResources)({ read: Effect.succeed(sample) }),
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* EnvironmentToolkit;
+      const read = () =>
+        toolkit
+          .handle("t3_host_resources_read", { environmentId })
+          .pipe(Stream.unwrap, Stream.runCollect);
+      expect((yield* read()).at(-1)?.result).toEqual({
+        ...sample,
+        environmentId,
+        platform: { os, arch },
+        observedAt: sampledAt,
+      });
+      yield* TestClock.adjust("4 seconds");
+      expect((yield* read()).at(-1)?.result).toEqual({
+        ...sample,
+        environmentId,
+        platform: { os, arch },
+        observedAt: sampledAt + 4000,
+      });
+    }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+          Layer.provideMerge(dependencies),
+        ),
+      ),
+    );
+  }),
+);

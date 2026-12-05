@@ -39,6 +39,7 @@ export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
   {
     readonly repositoryRoot: (cwd: string) => Effect.Effect<string | null, GitManagerServiceError>;
+    readonly resolveCommit: GitVcsDriver.GitVcsDriver["Service"]["resolveCommit"];
     readonly hasCommit: (input: {
       readonly cwd: string;
       readonly refName: string;
@@ -306,6 +307,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
+    resolveCommit: git.resolveCommit,
     hasCommit: Effect.fn("GitWorkflowService.hasCommit")(function (input) {
       return ensureGitCommand("GitWorkflowService.hasCommit", input.cwd).pipe(
         Effect.andThen(

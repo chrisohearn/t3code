@@ -636,6 +636,7 @@ const make = Effect.gen(function* () {
     const reused = input.reusedWorktree;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
+    let creationCommit: string | null = null;
     let createdBranch: string | null = null;
     let createdTaskFolder: string | null = null;
     let setupTerminalId: string | null = null;
@@ -961,6 +962,10 @@ const make = Effect.gen(function* () {
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
+        creationCommit = yield* git.resolveCommit({ cwd: worktree.path, revision: "HEAD" }).pipe(
+          Effect.map((result) => result.commitSha),
+          Effect.orElseSucceed(() => null),
+        );
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -1211,6 +1216,17 @@ const make = Effect.gen(function* () {
               commandId: CommandId.make(`${input.commandId}:release`),
               threadId,
               runId,
+              ...(createdWorktreePath !== null && createdBranch !== null && creationCommit !== null
+                ? {
+                    worktreeCreation: {
+                      projectId: input.projectId,
+                      path: createdWorktreePath,
+                      branch: createdBranch,
+                      commitSha: creationCommit,
+                      originalRunId: runId,
+                    },
+                  }
+                : {}),
             })
             .pipe(Effect.mapError(mapError(input, "release-run", threadId)));
         }

@@ -1,3 +1,4 @@
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as McpEvents from "../mcp/McpEvents.ts";
 import * as McpBridgeMetrics from "../mcp/McpBridgeMetrics.ts";
@@ -87,6 +88,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(EnvironmentThemeService)({}),
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
+  Layer.mock(HostResources)({}),
   Layer.mock(TaskFolders)({}),
   Layer.mock(IssueService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),

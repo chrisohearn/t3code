@@ -1,3 +1,4 @@
+import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as ThreadLaunchMcp from "../../ThreadLaunchMcpService.ts";
 import {
   OrchestratorMcpFailure,
@@ -61,6 +62,29 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings.pipe(
   Effect.orElseSucceed(() => (project: ProjectRecord) => project),
 );
 
+const projectRepository = Effect.fn("ProjectToolkit.projectRepository")(function* (
+  input: { readonly projectId: ProjectId; readonly baseRef?: string | undefined },
+  fetch = false,
+) {
+  const { scope } = yield* readCaller();
+  if (fetch && scope.client !== undefined && scope.client.sourceControlWrite !== true)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Fetching requires source-control:write.",
+    });
+  const repositories = yield* RepositoryEvidence.ProjectRepositoryEvidence;
+  const evidence = yield* repositories
+    .read({ ...input, fetch })
+    .pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidProjectRepository"
+          ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.detail })
+          : unavailable(),
+      ),
+    );
+  return { ...evidence, environmentId: scope.environmentId };
+});
+
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
@@ -93,6 +117,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         });
       return (yield* withSavedProjectSettings)(result.value);
     }),
+  ),
+  t3_project_repository_read: McpToolAccess.reads((input) => projectRepository(input)),
+  t3_project_repository_fetch: McpToolAccess.writesEnvironment(
+    (input, check) => check.pipe(Effect.andThen(projectRepository(input, true))),
+    { linkedCallers: "allowed" },
   ),
   t3_project_create: McpToolAccess.writesEnvironment(
     ({ workspaceRoot, ...input }) =>

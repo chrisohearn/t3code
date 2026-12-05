@@ -1115,6 +1115,7 @@ function threadRun(
     (attempt) => attempt.runId === run.id && attempt.attemptOrdinal === 1,
   );
   return {
+    ...(run.worktreeCreation === undefined ? {} : { worktreeCreation: run.worktreeCreation }),
     ...(original === undefined
       ? {}
       : {

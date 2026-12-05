@@ -1,3 +1,4 @@
+import * as ProjectRepositoryEvidence from "../project/ProjectRepositoryEvidence.ts";
 import * as JarvisPlaybook from "./JarvisPlaybook.ts";
 import * as BridgeStatusService from "./BridgeStatusService.ts";
 import { BridgeToolkit } from "./toolkits/bridge/tools.ts";
@@ -1639,6 +1640,7 @@ export const layerProjectRegistration = toolkitRegistration(
   ProjectHandlers.layer,
 ).pipe(
   Layer.provide(ThreadLaunchMcp.layer),
+  Layer.provide(ProjectRepositoryEvidence.layer),
   Layer.provide(Layer.mergeAll(ThreadRoles.layer, LaunchPresets.layer)),
 );
 

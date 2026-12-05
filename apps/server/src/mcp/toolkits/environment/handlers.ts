@@ -1,7 +1,9 @@
 import { OrchestratorMcpFailure, type ServerSettings } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
+import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -51,6 +53,22 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         serverVersion: descriptor.serverVersion,
         platform: descriptor.platform,
         preferences: preferences(current),
+      };
+    }),
+  ),
+  t3_host_resources_read: McpToolAccess.reads(() =>
+    Effect.gen(function* () {
+      const { descriptor } = yield* access;
+      const resources = yield* HostResources.HostResources;
+      const snapshot = yield* resources.read;
+      return {
+        ...snapshot,
+        observedAt: yield* Clock.currentTimeMillis,
+        environmentId: descriptor.environmentId,
+        platform: descriptor.platform,
+        memoryPressure: snapshot.memoryPressure ?? {
+          status: descriptor.platform.os === "linux" ? "unavailable" : "unsupported",
+        },
       };
     }),
   ),
