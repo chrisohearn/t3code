@@ -1,0 +1,254 @@
+name: Fork platform artifact qualification
+
+on:
+  push:
+    tags:
+      - "v*-preview.*"
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Exact preview release tag whose source will be qualified
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: fork-artifact-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve exact release source
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      source_tag: ${{ steps.version.outputs.tag }}
+      source_sha: ${{ steps.version.outputs.sha }}
+      source_tree: ${{ steps.version.outputs.tree }}
+      workflow_blob: ${{ steps.version.outputs.workflow_blob }}
+    steps:
+      - name: Checkout workflow ref and tags
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - id: version
+        shell: bash
+        env:
+          TAG: ${{ inputs.source_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]{8}\.[0-9]+)$ ]]
+          version=${BASH_REMATCH[1]}
+          git show-ref --verify --quiet "refs/tags/$TAG"
+          source_sha=$(git rev-parse "$TAG^{commit}")
+          source_tree=$(git rev-parse "$source_sha^{tree}")
+          workflow_blob=$(git rev-parse "$source_sha:.github/workflows/ci.yml")
+          printf 'value=%s\ntag=%s\nsha=%s\ntree=%s\nworkflow_blob=%s\n' \
+            "$version" "$TAG" "$source_sha" "$source_tree" "$workflow_blob" >> "$GITHUB_OUTPUT"
+
+  bundle:
+    name: Build shared desktop bundle
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Stamp exact release version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/update-release-package-versions.ts "$VERSION"
+
+      - name: Build desktop bundle
+        run: vp run build:desktop:bundle
+
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Upload shared desktop bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-bundle
+          path: |
+            apps/server/dist/**
+            apps/desktop/dist-electron/**
+          if-no-files-found: error
+          compression-level: 1
+
+  linux_arm64_cli:
+    name: Native Linux arm64 CLI archive
+    needs: [prepare]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Setup native ARM64 Rust target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Build exact-version server bundle
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]{8}\.[0-9]+$ ]]
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run --filter t3 build
+
+      - name: Build native ARM64 resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-unknown-linux-gnu
+
+      - name: Build ARM64 SEA, archive, and smoke-test
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_TREE: ${{ needs.prepare.outputs.source_tree }}
+          WORKFLOW_BLOB: ${{ needs.prepare.outputs.workflow_blob }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-arm64"
+          cp native/resource-monitor/target/aarch64-unknown-linux-gnu/release/t3-resource-monitor "$RUNNER_TEMP/cli-resource-monitor/linux-arm64/"
+          node apps/server/scripts/cli.ts build-exe --verbose
+          apps/server/dist-exe/t3 --version
+          node scripts/build-cli-archive.ts --platform linux --arch arm64 --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$VERSION-linux-arm64.tar.gz" --expect-version "$VERSION"
+          printf 'version=%s\nsource_commit=%s\nsource_tree=%s\nworkflow_blob=%s\n' \
+            "$VERSION" "$SOURCE_SHA" "$SOURCE_TREE" "$WORKFLOW_BLOB" > release-cli/build-info.txt
+          (cd release-cli && sha256sum "t3-$VERSION-linux-arm64.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload native ARM64 archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-linux-arm64-cli
+          path: release-cli/*
+          if-no-files-found: error
+          compression-level: 0
+
+  linux_x64_desktop:
+    name: Build Linux x64 CLI for WSL bundle
+    needs: [bundle, prepare]
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      ref: ${{ needs.prepare.outputs.source_sha }}
+      release_channel: preview
+      clerk_publishable_key: ""
+      clerk_jwt_template: ""
+      clerk_cli_oauth_client_id: ""
+      relay_url: ""
+      label: Linux x64 qualification
+      runner: ubuntu-24.04
+      platform: linux
+      target: AppImage
+      arch: x64
+      rust_target: x86_64-unknown-linux-gnu
+      resource_key: linux-x64
+      cli_archive: true
+      launch_check: false
+      relay_client_tracing: false
+
+  windows_x64_desktop:
+    name: Build Windows x64 Beta installer
+    needs: [bundle, prepare, linux_x64_desktop]
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      ref: ${{ needs.prepare.outputs.source_sha }}
+      release_channel: preview
+      clerk_publishable_key: ""
+      clerk_jwt_template: ""
+      clerk_cli_oauth_client_id: ""
+      relay_url: ""
+      label: Windows x64 qualification
+      runner: ubuntu-24.04
+      platform: win
+      target: nsis
+      arch: x64
+      rust_target: x86_64-pc-windows-msvc
+      resource_key: win32-x64
+      cli_archive: true
+      launch_check: false
+      relay_client_tracing: false
+      verify_runner: windows-2025
+
+  windows_installer_identity:
+    name: Record Windows installer identity and signature
+    needs: [prepare, windows_x64_desktop]
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Download exact-run Windows installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-win-x64
+          path: installer
+
+      - name: Record installer identity, signature, and checksum
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem installer -Filter '*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'Expected a Windows NSIS installer was not uploaded.' }
+          $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
+          $identity = (Get-Item $installer.FullName).VersionInfo
+          $expected = "T3-Code-$env:VERSION-x64.exe"
+          if ($installer.Name -ne $expected) { throw "Unexpected installer name: $($installer.Name)" }
+          @(
+            "installer=$($installer.Name)"
+            "product=$($identity.ProductName)"
+            "company=$($identity.CompanyName)"
+            "file_version=$($identity.FileVersion)"
+            "signature_status=$($signature.Status)"
+            "signer=$($signature.SignerCertificate.Subject)"
+            "sha256=$((Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+            "source_commit=$env:SOURCE_SHA"
+          ) | Set-Content -Encoding utf8 installer/qualification.txt
+          if ($identity.ProductName -ne 'T3 Code (Beta)') { throw "Unexpected product identity: $($identity.ProductName)" }
+          Get-ChildItem installer -File | Where-Object Name -ne 'SHA256SUMS' |
+            ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $($_.Name)" } |
+            Set-Content -Encoding ascii installer/SHA256SUMS
+          Get-Content installer/qualification.txt | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload installer qualification receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-windows-x64-installer-qualification
+          path: installer/*
+          if-no-files-found: error
+          compression-level: 0
