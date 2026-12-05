@@ -355,7 +355,7 @@ describe("v2 thread shell lists", () => {
       ...v2ShellSnapshot,
       threads: [root, child, grandchild],
     });
-    expect(isThreadWorking(registry.get(parent)!)).toBe(true);
+    expect(isThreadWorking(registry.get(parent)!)).toBe(false);
 
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,
@@ -372,7 +372,7 @@ describe("v2 thread shell lists", () => {
       threads: [root, child, grandchild],
     });
     expect(registry.get(parent)?.pendingSubagentRequest).toBeNull();
-    expect(isThreadWorking(registry.get(parent)!)).toBe(true);
+    expect(isThreadWorking(registry.get(parent)!)).toBe(false);
     disposeInputs();
     disposeParent();
     registry.dispose();

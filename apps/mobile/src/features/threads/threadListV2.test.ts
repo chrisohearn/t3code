@@ -1704,7 +1704,8 @@ describe("buildThreadListV2ListItems row-state stamps", () => {
 describe("Working section beta", () => {
   const running = {
     status: "running" as const,
-    activeRunId: null,
+    activeRunId: RunId.make("active-run"),
+    activityStartedAt: "2026-03-09T10:00:00.000Z",
     providerInstanceId: ProviderInstanceId.make("codex"),
     providerName: "Codex",
     lastError: null,
@@ -1810,11 +1811,16 @@ describe("Working section beta", () => {
     const layout = buildThreadListV2Items({
       threads: [
         makeThread({ id: ThreadId.make("active"), title: "active" }),
-        makeThread({ id: ThreadId.make("working"), title: "working", runtime: running }),
+        makeThread({
+          id: ThreadId.make("working"),
+          title: "working",
+          runtime: running,
+          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedAt: "2026-06-01T12:00:00.000Z",
+        }),
         makeThread({
           id: ThreadId.make("snoozed"),
           title: "snoozed",
-          runtime: running,
           snoozedUntil: "2026-06-03T09:00:00.000Z",
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),

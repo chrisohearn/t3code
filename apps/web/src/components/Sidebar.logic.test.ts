@@ -1068,7 +1068,7 @@ describe("unseen completion with background work", () => {
         isSelected: false,
       }),
     ).toBe(expected.receded);
-    expect(isSidebarThreadWorking(thread)).toBe(expected.receded);
+    expect(isSidebarThreadWorking(thread)).toBe(false);
     expect(resolveThreadStatusPill({ thread })).toMatchObject({ label: expected.pill });
   });
 });
@@ -1076,7 +1076,8 @@ describe("unseen completion with background work", () => {
 describe("Working shelf (beta)", () => {
   const runtime = {
     status: "running" as const,
-    activeRunId: null,
+    activeRunId: RunId.make("active-run"),
+    activityStartedAt: "2026-03-09T10:00:00.000Z",
     providerInstanceId: ProviderInstanceId.make("codex"),
     providerName: "Codex",
     lastError: null,
@@ -1102,9 +1103,9 @@ describe("Working shelf (beta)", () => {
     pendingBackgroundTasks: [backgroundTask],
   };
 
-  it("folds away running threads and threads waiting on background work only", () => {
+  it("shows running threads in Working and leaves parked threads visible", () => {
     expect(isSidebarThreadWorking({ ...idle, runtime })).toBe(true);
-    expect(isSidebarThreadWorking(waiting)).toBe(true);
+    expect(isSidebarThreadWorking(waiting)).toBe(false);
     expect(isSidebarThreadWorking(idle)).toBe(false);
     expect(isSidebarThreadWorking({ ...idle, runtime, hasPendingApprovals: true })).toBe(false);
     expect(isSidebarThreadWorking({ ...idle, runtime, hasPendingUserInput: true })).toBe(false);

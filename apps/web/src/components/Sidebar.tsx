@@ -35,6 +35,7 @@ import {
 import {
   asLaunchingThread,
   createInboxReturnTracker,
+  isInboxThreadSnoozed,
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
@@ -684,7 +685,8 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
       );
     } else {
       const section = resolveSidebarThreadSection({
-        snoozed: configLoaded && effectiveSnoozed(thread, { now: preciseNow }),
+        snoozed:
+          configLoaded && isInboxThreadSnoozed(thread, { now: preciseNow, workingShelfEnabled }),
         settled: configLoaded && thread.settledOverride === "settled",
         pinned: thread.pinnedAt != null,
       });
