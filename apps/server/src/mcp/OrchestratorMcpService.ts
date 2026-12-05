@@ -2676,27 +2676,35 @@ const make = Effect.gen(function* () {
               failure("orchestration_error", `Could not list scheduled tasks: ${error.message}`),
             ),
           );
+        const scopedTasks = tasks.filter(
+          (task) =>
+            (projectId === undefined || task.projectId === projectId) &&
+            (input.scheduledTaskId === undefined || task.id === input.scheduledTaskId),
+        );
         // History is extra: a failed read must not hide the tasks themselves.
         const reliability = new Map(
-          (yield* scheduledTasks.reliability().pipe(Effect.orElseSucceed(() => []))).map(
+          (yield* scheduledTasks.reliability(scopedTasks).pipe(Effect.orElseSucceed(() => []))).map(
             (entry) => [entry.taskId, entry] as const,
           ),
         );
         return {
-          tasks: tasks
-            .filter(
-              (task) =>
-                (projectId === undefined || task.projectId === projectId) &&
-                (input.scheduledTaskId === undefined || task.id === input.scheduledTaskId),
-            )
-            .map((task) => {
-              const { recentFailures, missedRun } = reliability.get(task.id) ?? {};
-              return {
-                ...scheduledTaskSummary(task, false),
-                ...(recentFailures === undefined ? {} : { recentFailures }),
-                ...(missedRun === undefined ? {} : { missedRun }),
-              };
-            }),
+          tasks: scopedTasks.map((task) => {
+            const { recentFailures, missedRun, lastFailedOccurrence } =
+              reliability.get(task.id) ?? {};
+            return {
+              ...scheduledTaskSummary(task, false),
+              ...(task.schedule.type === "once" && task.lastRunStatus === "failed"
+                ? {
+                    lastFailedOccurrence:
+                      lastFailedOccurrence?.startedAt === task.lastRunAt
+                        ? lastFailedOccurrence
+                        : { status: "unknown" as const, startedAt: task.lastRunAt },
+                  }
+                : {}),
+              ...(recentFailures === undefined ? {} : { recentFailures }),
+              ...(missedRun === undefined ? {} : { missedRun }),
+            };
+          }),
         };
       },
     ),
