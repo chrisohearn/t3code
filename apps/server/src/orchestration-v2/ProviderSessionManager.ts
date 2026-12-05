@@ -684,6 +684,9 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
+                  hasQueuedGoalDelivery: projectionStore
+                    .hasQueuedGoalDelivery(threadId)
+                    .pipe(Effect.orElseSucceed(() => false)),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(

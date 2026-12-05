@@ -11024,6 +11024,83 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect.each(["terminal PR callback", "agent callback"] as const)(
+    "lets a %s yield a goal boundary without promoting monitor noise",
+    (callbackKind) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make(`runtime-goal-queued-callback:${callbackKind}`);
+        const { send, runFor, end, startedRunIds } = yield* queueTestThread(threadId);
+        yield* send("goal", "agent", true);
+
+        const key = { host: "github.com", repository: "owner/repo", number: 208 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`${threadId}:watch`),
+          threadId,
+          ...key,
+          watching: true,
+          link: { url: "https://github.com/owner/repo/pull/208", source: "agent" },
+        });
+        const watch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+        assert.isDefined(watch);
+        const callback = (keyName: string, terminal: boolean) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}:sync:${keyName}`),
+            threadId,
+            ...key,
+            startedAt: watch.startedAt,
+            watch: terminal ? null : { ...watch, wakes: 1 },
+            wake: {
+              messageId: MessageId.make(`${threadId}:message:${keyName}`),
+              text: keyName,
+              notification: {
+                source: { kind: "monitor" },
+                outcome: terminal ? "completed" : "updated",
+                summary: keyName,
+              },
+            },
+          });
+
+        yield* callback("noise", false);
+        assert.isFalse(yield* store.hasQueuedGoalDelivery(threadId));
+        const material =
+          callbackKind === "terminal PR callback"
+            ? callback("terminal", true)
+            : orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`${threadId}:material`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:message:terminal`),
+                text: "Material callback",
+                attachments: [],
+                createdBy: "agent",
+                creationSource: "mcp",
+                senderThreadId: ThreadId.make("callback-agent"),
+                dispatchMode: { type: "queue_after_active" },
+              });
+        yield* material;
+        yield* material;
+        const queued = yield* runFor("terminal");
+        assert.equal(queued.status, "queued");
+        assert.isTrue(yield* store.hasQueuedGoalDelivery(threadId));
+
+        // The adapter requests a clean completion; the regular queue still owns ordering.
+        yield* end("goal", "completed");
+        assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("noise")).id);
+        yield* end("noise", "completed");
+        assert.equal(yield* Queue.take(startedRunIds), queued.id);
+        assert.isFalse(yield* store.hasQueuedGoalDelivery(threadId));
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(
+          after.runs.filter((run) => run.userMessageId === queued.userMessageId),
+          1,
+        );
+      }),
+  );
+
   it.effect.each(["outside send", "scheduled continuation"] as const)(
     "a later completed run releases a snooze-held %s only once the thread is awake",
     (kind) =>

@@ -7133,10 +7133,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               event.status === "completed" &&
               nativeThreadId != null
             ) {
-              const hasPendingWake = (yield* mcpSessions.read(input.context.input.threadId))
-                ?.hasPendingWake;
-              // Decided under the permit before the hold exists, so no continuation can adopt it first.
-              const waitsForWake = hasPendingWake === undefined ? false : yield* hasPendingWake;
+              const session = yield* mcpSessions.read(input.context.input.threadId);
+              // Decide before publishing a hold, so a continuation cannot adopt it first.
+              const waitsForWake =
+                (yield* session?.hasPendingWake ?? Effect.succeed(false)) ||
+                (!hasActiveDescendants &&
+                  (yield* session?.hasQueuedGoalDelivery ?? Effect.succeed(false)));
               goalHolds.set(nativeThreadId, {
                 context: input.context,
                 event,
