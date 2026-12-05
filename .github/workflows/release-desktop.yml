@@ -600,8 +600,7 @@ jobs:
           pnpm_config_prefer_offline: "true"
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: true
           T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: ${{ steps.capture_helper_cache.outputs.cache-hit == 'true' }}
-          T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED: ${{ inputs.qualify_windows_preview_feed }}
-          T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ inputs.qualify_windows_preview_feed && 'chrisohearn/t3code' || '' }}
+          T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED: ${{ inputs.qualify_windows_preview_feed && inputs.release_channel == 'preview' }}
           T3CODE_DESKTOP_UNTRUSTED_BUNDLE: ${{ inputs.untrusted_bundle }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -900,7 +899,7 @@ jobs:
             --arch "${{ inputs.arch }}" --build-version "${{ inputs.version }}" --verbose
 
       - name: Verify embedded fork update feed
-        if: inputs.qualify_windows_preview_feed
+        if: inputs.qualify_windows_preview_feed && inputs.release_channel == 'preview' && inputs.platform == 'win' && inputs.target == 'nsis'
         shell: bash
         run: |
           set -euo pipefail

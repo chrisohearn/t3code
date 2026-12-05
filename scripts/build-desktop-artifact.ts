@@ -2866,7 +2866,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     (yield* Config.Boolean("T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED").pipe(
       Config.withDefault(false),
     ));
-  if (!isDesktopPreviewVersion(version) || qualifyWindowsPreviewFeed) {
+  if (qualifyWindowsPreviewFeed) {
+    buildConfig.publish = [
+      { provider: "github", owner: "chrisohearn", repo: "t3code", releaseType: "release" },
+    ];
+  } else if (!isDesktopPreviewVersion(version)) {
     const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
     if (publishConfig) {
       buildConfig.publish = [publishConfig];

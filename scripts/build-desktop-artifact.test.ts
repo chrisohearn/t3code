@@ -587,6 +587,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         undefined,
       );
 
+      const stable = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.0.41",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.deepStrictEqual(stable.publish, [
+        { provider: "github", owner: "pingdotgg", repo: "t3code", releaseType: "release" },
+      ]);
       assert.deepStrictEqual(windows.publish, [
         { provider: "github", owner: "chrisohearn", repo: "t3code", releaseType: "release" },
       ]);
@@ -598,7 +610,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           ConfigProvider.fromEnv({
             env: {
               GITHUB_REPOSITORY: "pingdotgg/t3code",
-              T3CODE_DESKTOP_UPDATE_REPOSITORY: "chrisohearn/t3code",
               T3CODE_DESKTOP_QUALIFY_WINDOWS_PREVIEW_FEED: "true",
             },
           }),
