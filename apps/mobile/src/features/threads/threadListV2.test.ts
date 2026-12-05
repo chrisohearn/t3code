@@ -1761,9 +1761,9 @@ describe("Working section beta", () => {
     const watch = decodePullRequestLink({
       host: "github.com",
       projectId: "project-1",
-      repository: "owner/repo",
-      number: 17,
-      url: "https://github.com/owner/repo/pull/17",
+      repository: "chrisohearn/dot-t3code-mcp",
+      number: 744,
+      url: "https://github.com/chrisohearn/dot-t3code-mcp/pull/744",
       source: "agent",
       linkedAt: NOW,
       snapshot: {
@@ -1778,7 +1778,7 @@ describe("Working section beta", () => {
       stack: null,
       watch: {
         startedAt: NOW,
-        headSha: "abc",
+        headSha: "ac1b4faca796d10f597a8e110019eae3b7e03ed4",
         failedChecks: [],
         passed: true,
         remarksThrough: NOW,
@@ -1798,7 +1798,9 @@ describe("Working section beta", () => {
     expect(layout(waiting).nextSnoozeWakeAt).toBeNull();
     expect(layout({ ...waiting, runtime: running }).workingCount).toBe(1);
     expect(layout(waiting).snoozedCount).toBe(1);
-    expect(layout({ ...waiting, hasPendingUserInput: true }).items).toHaveLength(1);
+    const pending = layout({ ...waiting, hasPendingUserInput: true });
+    expect(pending.snoozedCount).toBe(0);
+    expect(pending.items).toHaveLength(1);
     expect(
       layout({ ...waiting, pullRequests: [{ ...watch, watch: undefined }] }).snoozedCount,
     ).toBe(0);

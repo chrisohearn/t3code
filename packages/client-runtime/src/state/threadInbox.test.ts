@@ -91,6 +91,18 @@ it("keeps an exact native usage-limit wake visible after a failed turn", () => {
   const options = { now: "2026-06-01T00:15:00.000Z", workingShelfEnabled: true };
   const armed = { runId: prior.latestRun!.runId, resetAt, autoResume: true };
   expect(isInboxThreadSnoozed(failed, options)).toBe(false);
+  expect(isInboxThreadSnoozed(thread("missing-wake", false), options)).toBe(false);
+  expect(
+    isInboxThreadSnoozed(
+      {
+        ...failed,
+        snoozedUntil: null,
+        latestRun: { ...failed.latestRun, status: "cancelled" },
+        limitRecovery: armed,
+      },
+      options,
+    ),
+  ).toBe(false);
   expect(isInboxThreadSnoozed({ ...failed, limitRecovery: armed }, options)).toBe(true);
   expect(
     isInboxThreadSnoozed({ ...failed, limitRecovery: { ...armed, autoResume: false } }, options),
