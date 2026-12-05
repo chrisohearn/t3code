@@ -217,6 +217,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
+    readonly expectedThreadSequence?: number;
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
@@ -921,6 +922,29 @@ const layerBase: Layer.Layer<
               cancelledEffectIds: [],
               tasksChanged: false,
             };
+          }
+
+          if (input.expectedThreadSequence !== undefined) {
+            const sequence = yield* eventStore.latestSequence({ threadId: input.threadId });
+            if (sequence !== input.expectedThreadSequence) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: sequence,
+                status: "rejected",
+                error: "Thread changed before settlement could commit.",
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+                tasksChanged: false,
+              };
+            }
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance

@@ -5102,6 +5102,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The thread received another run before settlement.",
         });
       }
+      const { turnItems: taskOutcomes } = yield* loadProjectionForCommand(command, ["turnItems"], {
+        turnItemTypes: ["dynamic_tool"],
+        turnItemStatuses: ["completed", "failed"],
+      });
+      // An ACP task outcome can report unfinished work even after its provider run has ended.
+      if (
+        taskOutcomes.some(
+          (item) =>
+            item.type === "dynamic_tool" &&
+            item.nativeItemRef?.driver === "acpRegistry" &&
+            item.nativeItemRef.nativeId?.startsWith("ws9-task-outcome-") &&
+            item.toolName === "Task acceptance: incomplete",
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} has an incomplete task outcome.`,
+        });
+      }
       const queuedMessages = yield* projectionStore
         .getMessagesById(
           command.threadId,
@@ -17816,6 +17836,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
+    const expectedThreadSequence =
+      command.type === "thread.settle" || command.type === "thread.auto-settle"
+        ? yield* eventSink
+            .latestSequence({ threadId: command.threadId })
+            .pipe(mapDispatchError(command))
+        : undefined;
     const plan = yield* dispatchOnce(command, sideChatIds).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
@@ -17903,7 +17929,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
-    if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
+    if (
+      expectedThreadSequence === undefined &&
+      plan.events.length === 0 &&
+      plan.effects.length === 0 &&
+      cancelledTask === undefined
+    ) {
       // A settle that ended nothing still records its receipt: a replayed Stop
       // effect then finds it instead of settling work that appeared since.
       const { resultSequence, inserted } = yield* Effect.gen(function* () {
@@ -17953,6 +17984,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: commandThreadId(command),
         commandType: command.type,
         acceptedAt,
+        ...(expectedThreadSequence === undefined ? {} : { expectedThreadSequence }),
         events:
           cancelledTask === undefined
             ? plan.events

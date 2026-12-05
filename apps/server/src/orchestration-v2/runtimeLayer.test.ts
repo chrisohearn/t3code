@@ -9416,6 +9416,133 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("preserves a thread with an ACP incomplete outcome", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectId = ProjectId.make("runtime-layer-incomplete-outcome-project");
+      const threadId = ThreadId.make("runtime-layer-incomplete-outcome-thread");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("runtime-layer-incomplete-outcome-create"),
+        threadId,
+        projectId,
+        title: "Settle after run",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: "/tmp/runtime-layer-incomplete-outcome",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("runtime-layer-incomplete-outcome-message"),
+        threadId,
+        messageId: MessageId.make("runtime-layer-incomplete-outcome-message"),
+        text: "Fix it and then settle this thread.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
+      if (run === undefined) return yield* Effect.die(new Error("Run missing."));
+
+      const expectedThreadSequence = yield* eventSink.latestSequence({ threadId });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("incomplete-outcome-events"),
+        events: [
+          {
+            id: EventId.make("incomplete-outcome-completed"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+          {
+            id: EventId.make("incomplete-outcome-item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("incomplete-outcome-item"),
+              type: "dynamic_tool",
+              threadId,
+              runId: run.id,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: ProviderDriverKind.make("acpRegistry"),
+                nativeId: "ws9-task-outcome-fixture",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 0,
+              status: "completed",
+              title: "Task acceptance: incomplete",
+              toolName: "Task acceptance: incomplete",
+              input: {},
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const stale = {
+        commandId: CommandId.make("incomplete-stale-settle"),
+        commandType: "thread.settle",
+        threadId,
+        expectedThreadSequence,
+        acceptedAt: now,
+        events: [
+          {
+            id: EventId.make("incomplete-stale-settled"),
+            type: "thread.settled" as const,
+            threadId,
+            occurredAt: now,
+            payload: { ...projection.thread, settledAt: now, settledOverride: "settled" as const },
+          },
+        ],
+        effects: [],
+      };
+      const rejected = yield* eventSink.commitCommand(stale);
+      assert.equal(rejected.receipt.status, "rejected");
+      assert.deepEqual(rejected.storedEvents, []);
+      const replay = yield* eventSink.commitCommand(stale);
+      assert.deepEqual(replay.receipt, rejected.receipt);
+      assert.deepEqual(replay.storedEvents, []);
+      const automatic = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          threadId,
+          commandId: CommandId.make("incomplete-auto-settle"),
+          snapshotAt: projection.thread.updatedAt,
+        })
+        .pipe(Effect.exit);
+      const explicit = yield* orchestrator
+        .dispatch({
+          type: "thread.settle",
+          threadId,
+          commandId: CommandId.make("incomplete-explicit-settle"),
+        })
+        .pipe(Effect.exit);
+      assert.equal(automatic._tag, "Failure");
+      assert.equal(explicit._tag, "Failure");
+      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledOverride);
+    }),
+  );
+
   it.effect("settles a thread its own agent settled once the turn completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
