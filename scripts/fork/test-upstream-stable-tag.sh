@@ -147,7 +147,8 @@ mkdir -p "$release_repo/scripts/fork"
 printf 'older publisher\n' >"$release_repo/scripts/fork/publish-release.sh"
 git -C "$release_repo" add tree.txt scripts/fork/publish-release.sh
 git -C "$release_repo" commit -q -m previous-release
-git -C "$release_repo" remote add origin "$release_remote"
+git -C "$release_repo" remote add origin https://github.com/test/fork.git
+git -C "$release_repo" config url."$release_remote".insteadOf https://github.com/test/fork.git
 git -C "$release_repo" tag v0.1.10-preview.20261119.1
 printf '%s\n' 'CODEX_SHADOW_COMPATIBILITY_RELEASE_NOTE_V1' >"$release_repo/scripts/fork/publish-release.sh"
 git -C "$release_repo" add scripts/fork/publish-release.sh
@@ -166,6 +167,13 @@ cat >"$tmp/release-bin/gh" <<'SH'
 set -euo pipefail
 if [[ "${1:-}" == release && "${2:-}" == create ]]; then
   shift 2
+  args=" $* "
+  [[ "$args" == *" --verify-tag "* ]] || { echo "missing --verify-tag" >&2; exit 1; }
+  refs=$(git ls-remote origin "refs/tags/$GH_EXPECT_TAG" "refs/tags/$GH_EXPECT_TAG^{}")
+  tag_commit=$(awk -v ref="refs/tags/$GH_EXPECT_TAG^{}" '$2 == ref { print $1 }' <<<"$refs")
+  [[ -n "$tag_commit" ]] || tag_commit=$(awk -v ref="refs/tags/$GH_EXPECT_TAG" '$2 == ref { print $1 }' <<<"$refs")
+  [[ "$tag_commit" == "$GH_EXPECT_SHA" ]] || { echo "tag was not pushed to the expected commit before release creation" >&2; exit 1; }
+  printf '%s\n' "$GH_EXPECT_TAG $tag_commit" >>"$GH_CALLS"
   while (($#)); do
     if [[ "$1" == --notes ]]; then
       shift
@@ -185,7 +193,9 @@ SH
 chmod +x "$tmp/release-bin/gh"
 (
   cd "$release_repo"
-  GH_NOTES="$tmp/release-notes" T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+  GH_NOTES="$tmp/release-notes" GH_CALLS="$tmp/gh-calls" \
+    GH_EXPECT_TAG="v$release_version" GH_EXPECT_SHA="$release_commit" \
+    T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$release_version" \
       "$release_artifacts" "$release_commit" 'Upstream sync test note.'
 )
@@ -211,7 +221,9 @@ printf 'archive\n' >"$next_artifacts/t3-$next_version-linux-x64.tar.gz"
 (cd "$next_artifacts" && sha256sum "t3-$next_version-linux-x64.tar.gz" >SHA256SUMS)
 (
   cd "$release_repo"
-  GH_NOTES="$tmp/next-release-notes" T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+  GH_NOTES="$tmp/next-release-notes" GH_CALLS="$tmp/gh-calls" \
+    GH_EXPECT_TAG="v$next_version" GH_EXPECT_SHA="$next_commit" \
+    T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$next_version" \
       "$next_artifacts" "$next_commit" 'Later upstream sync note.'
 )
@@ -222,4 +234,44 @@ else
   echo 'FAIL later release repeated the Codex shadow compatibility note'
   fail=1
 fi
+
+# A pre-existing tag at another commit is immutable: refuse before release creation.
+wrong_version=0.1.10-preview.20261119.4
+wrong_tag="v$wrong_version"
+git -C "$release_repo" push -q origin "$release_commit:refs/tags/$wrong_tag"
+printf 'build %s\n' "$next_commit" >"$tmp/release-next/build.txt"
+: >"$tmp/gh-calls-before-mismatch"
+cp "$tmp/gh-calls" "$tmp/gh-calls-before-mismatch"
+set +e
+(
+  cd "$release_repo"
+  GH_NOTES="$tmp/wrong-release-notes" GH_CALLS="$tmp/gh-calls" \
+    GH_EXPECT_TAG="$wrong_tag" GH_EXPECT_SHA="$next_commit" \
+    T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+    PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$wrong_version" \
+      "$next_artifacts" "$next_commit" 'Must not publish a mispointed tag.'
+) >"$tmp/wrong-release.out" 2>&1
+mismatch_rc=$?
+set -e
+check "mismatched existing tag is refused" "$mismatch_rc" 1
+check "mismatched tag never reaches release creation" "$(wc -l <"$tmp/gh-calls" | tr -d ' ')" "$(wc -l <"$tmp/gh-calls-before-mismatch" | tr -d ' ')"
+check "mismatched tag remains unchanged" "$(git -C "$release_repo" ls-remote origin "refs/tags/$wrong_tag" | awk 'NR == 1 { print $1 }')" "$release_commit"
+
+# A release destination mismatch must be refused before pushing a tag or calling gh.
+destination_version=0.1.10-preview.20261119.5
+destination_tag="v$destination_version"
+set +e
+(
+  cd "$release_repo"
+  GH_NOTES="$tmp/destination-release-notes" GH_CALLS="$tmp/gh-calls" \
+    GH_EXPECT_TAG="$destination_tag" GH_EXPECT_SHA="$next_commit" \
+    T3_FORK_REPO=test/other T3_FORK_BRANCH=integration \
+    PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$destination_version" \
+      "$next_artifacts" "$next_commit" 'Must not publish to a mismatched destination.'
+) >"$tmp/destination-release.out" 2>&1
+destination_rc=$?
+set -e
+check "mismatched configured destination is refused" "$destination_rc" 1
+check "destination mismatch does not create tag" "$(git -C "$release_repo" ls-remote origin "refs/tags/$destination_tag" | wc -l | tr -d ' ')" 0
+check "destination mismatch never reaches release creation" "$(wc -l <"$tmp/gh-calls" | tr -d ' ')" "$(wc -l <"$tmp/gh-calls-before-mismatch" | tr -d ' ')"
 exit $fail
