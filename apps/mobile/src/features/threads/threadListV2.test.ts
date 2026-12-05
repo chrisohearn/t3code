@@ -25,6 +25,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -50,6 +51,7 @@ import {
 } from "./threadListV2";
 
 const environmentId = EnvironmentId.make("environment-1");
+const decodePullRequestLink = Schema.decodeUnknownSync(ThreadPullRequestLink);
 const decodeThreadShell = Schema.decodeUnknownSync(OrchestrationV2ThreadShell);
 
 function makeThread(
@@ -1754,6 +1756,102 @@ describe("Working section beta", () => {
     });
   const ids = (layout: ReturnType<typeof buildThreadListV2Items>) =>
     layout.items.map((item) => item.thread.id);
+
+  it("places an active merge watch in Snoozed between executions, except during human input", () => {
+    const watch = decodePullRequestLink({
+      host: "github.com",
+      projectId: "project-1",
+      repository: "chrisohearn/dot-t3code-mcp",
+      number: 744,
+      url: "https://github.com/chrisohearn/dot-t3code-mcp/pull/744",
+      source: "agent",
+      linkedAt: NOW,
+      snapshot: {
+        state: "open",
+        title: "Change",
+        headBranch: "change",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt: null,
+        syncedAt: NOW,
+      },
+      stack: null,
+      watch: {
+        startedAt: NOW,
+        headSha: "ac1b4faca796d10f597a8e110019eae3b7e03ed4",
+        failedChecks: [],
+        passed: true,
+        remarksThrough: NOW,
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+        until: "merged",
+      },
+    });
+    const waiting = makeThread({
+      id: ThreadId.make("merge-wait"),
+      title: "Merge wait",
+      pullRequests: [watch],
+    });
+    const layout = (thread: EnvironmentThreadShell) => build({ threads: [thread] });
+    expect(layout(waiting).snoozedCount).toBe(1);
+    expect(layout(waiting).nextSnoozeWakeAt).toBeNull();
+    expect(layout({ ...waiting, runtime: running }).workingCount).toBe(1);
+    expect(layout(waiting).snoozedCount).toBe(1);
+    const pending = layout({ ...waiting, hasPendingUserInput: true });
+    expect(pending.snoozedCount).toBe(0);
+    expect(pending.items).toHaveLength(1);
+    expect(layout({ ...waiting, pendingGuestMessageCount: 1 }).snoozedCount).toBe(0);
+    const expired = build({
+      threads: [{ ...waiting, snoozedUntil: "2026-06-01T23:59:00.000Z" }],
+      snoozedShelfExpanded: true,
+    });
+    const row = buildThreadListV2ListItems({
+      ...expired,
+      pendingTasks: [],
+      workingShelfExpanded: false,
+      snoozedShelfExpanded: true,
+      snoozeLabelNow: NOW,
+    }).find((item) => item.type === "v2-thread");
+    expect(row?.snoozeWakeLabelText).toBe(watch.url);
+    expect(
+      layout({ ...waiting, pullRequests: [{ ...watch, watch: undefined }] }).snoozedCount,
+    ).toBe(0);
+  });
+
+  it("places a failed run with an armed native recovery under its exact wake", () => {
+    const runId = RunId.make("run:limited");
+    const resetAt = "2026-06-02T01:00:00.000Z";
+    const failed = makeThread({
+      id: ThreadId.make("retry"),
+      title: "Retry",
+      snoozedAt: "2026-06-01T23:50:00.000Z",
+      snoozedUntil: resetAt,
+      runtime: {
+        ...running,
+        activeRunId: null,
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        usageLimitResetAt: resetAt,
+        updatedAt: NOW,
+      },
+      latestRun: {
+        runId,
+        status: "failed",
+        requestedAt: "2026-06-01T23:55:00.000Z",
+        startedAt: "2026-06-01T23:55:00.000Z",
+        completedAt: NOW,
+        assistantMessageId: null,
+      },
+      limitRecovery: { runId, resetAt, autoResume: true },
+    });
+    const layout = (thread: EnvironmentThreadShell) => build({ threads: [thread] });
+    expect(layout(failed).nextSnoozeWakeAt).toBe(resetAt);
+    expect(layout(failed).snoozedCount).toBe(1);
+    expect(layout({ ...failed, limitRecovery: null }).snoozedCount).toBe(0);
+    expect(layout({ ...failed, hasPendingUserInput: true }).snoozedCount).toBe(0);
+    expect(layout({ ...failed, hasActionableProposedPlan: true }).snoozedCount).toBe(0);
+  });
 
   it("folds unpinned working threads into a collapsed shelf", () => {
     const layout = build();
