@@ -258,7 +258,11 @@ fi
 wrong_version=0.1.10-preview.20261119.4
 wrong_tag="v$wrong_version"
 git -C "$release_repo" push -q "$release_remote" "$release_commit:refs/tags/$wrong_tag"
-printf 'build %s\n' "$next_commit" >"$tmp/release-next/build.txt"
+wrong_artifacts="$tmp/wrong-release/artifacts"
+mkdir -p "$wrong_artifacts"
+printf 'build %s\n' "$next_commit" >"$tmp/wrong-release/build.txt"
+printf 'archive\n' >"$wrong_artifacts/t3-$wrong_version-linux-x64.tar.gz"
+(cd "$wrong_artifacts" && sha256sum "t3-$wrong_version-linux-x64.tar.gz" >SHA256SUMS)
 : >"$tmp/gh-calls-before-mismatch"
 cp "$tmp/gh-calls" "$tmp/gh-calls-before-mismatch"
 set +e
@@ -270,17 +274,28 @@ set +e
     REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
     TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$wrong_version" \
-      "$next_artifacts" "$next_commit" 'Must not publish a mispointed tag.'
+      "$wrong_artifacts" "$next_commit" 'Must not publish a mispointed tag.'
 ) >"$tmp/wrong-release.out" 2>&1
 mismatch_rc=$?
 set -e
 check "mismatched existing tag is refused" "$mismatch_rc" 1
+if grep -Fq "refusing to publish $wrong_tag: remote tag points to" "$tmp/wrong-release.out"; then
+  echo 'ok   mismatched-tag fixture reaches the immutable-tag guard'
+else
+  echo 'FAIL mismatched-tag fixture did not reach the immutable-tag guard'
+  fail=1
+fi
 check "mismatched tag never reaches release creation" "$(wc -l <"$tmp/gh-calls" | tr -d ' ')" "$(wc -l <"$tmp/gh-calls-before-mismatch" | tr -d ' ')"
 check "mismatched tag remains unchanged" "$(git -C "$release_repo" ls-remote origin "refs/tags/$wrong_tag" | awk 'NR == 1 { print $1 }')" "$release_commit"
 
 # A release destination mismatch must be refused before pushing a tag or calling gh.
 destination_version=0.1.10-preview.20261119.5
 destination_tag="v$destination_version"
+destination_artifacts="$tmp/destination-release/artifacts"
+mkdir -p "$destination_artifacts"
+printf 'build %s\n' "$next_commit" >"$tmp/destination-release/build.txt"
+printf 'archive\n' >"$destination_artifacts/t3-$destination_version-linux-x64.tar.gz"
+(cd "$destination_artifacts" && sha256sum "t3-$destination_version-linux-x64.tar.gz" >SHA256SUMS)
 set +e
 (
   cd "$release_repo"
@@ -290,11 +305,50 @@ set +e
     REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
     TEST_LOCAL_PUSH_REMOTE="$release_remote" \
     PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$destination_version" \
-      "$next_artifacts" "$next_commit" 'Must not publish to a mismatched destination.'
+      "$destination_artifacts" "$next_commit" 'Must not publish to a mismatched destination.'
 ) >"$tmp/destination-release.out" 2>&1
 destination_rc=$?
 set -e
 check "mismatched configured destination is refused" "$destination_rc" 1
+if grep -Fq "origin push destination does not match release repository test/other" "$tmp/destination-release.out"; then
+  echo 'ok   destination fixture reaches the repository-match guard'
+else
+  echo 'FAIL destination fixture did not reach the repository-match guard'
+  fail=1
+fi
 check "destination mismatch does not create tag" "$(git -C "$release_repo" ls-remote origin "refs/tags/$destination_tag" | wc -l | tr -d ' ')" 0
 check "destination mismatch never reaches release creation" "$(wc -l <"$tmp/gh-calls" | tr -d ' ')" "$(wc -l <"$tmp/gh-calls-before-mismatch" | tr -d ' ')"
+
+# Git's pushInsteadOf rules must be reflected by the effective URL validation.
+rewrite_version=0.1.10-preview.20261119.6
+rewrite_tag="v$rewrite_version"
+rewrite_artifacts="$tmp/rewrite-release/artifacts"
+mkdir -p "$rewrite_artifacts"
+printf 'build %s\n' "$next_commit" >"$tmp/rewrite-release/build.txt"
+printf 'archive\n' >"$rewrite_artifacts/t3-$rewrite_version-linux-x64.tar.gz"
+(cd "$rewrite_artifacts" && sha256sum "t3-$rewrite_version-linux-x64.tar.gz" >SHA256SUMS)
+git -C "$release_repo" config --unset remote.origin.pushurl
+git -C "$release_repo" config remote.origin.url https://github.com/test/fork.git
+git -C "$release_repo" config url.https://github.com/test/other.git.pushInsteadOf https://github.com/test/fork.git
+set +e
+(
+  cd "$release_repo"
+  GH_NOTES="$tmp/rewrite-release-notes" GH_CALLS="$tmp/gh-calls" \
+    GH_EXPECT_TAG="$rewrite_tag" GH_EXPECT_SHA="$next_commit" \
+    T3_FORK_REPO=test/fork T3_FORK_BRANCH=integration \
+    REAL_GIT="$real_git" TEST_PUSH_REMOTE=https://github.com/test/fork.git \
+    TEST_LOCAL_PUSH_REMOTE="$release_remote" \
+    PATH="$tmp/release-bin:$PATH" bash "$here/publish-release.sh" "$rewrite_version" \
+      "$rewrite_artifacts" "$next_commit" 'Must not follow a rewritten push URL.'
+) >"$tmp/rewrite-release.out" 2>&1
+rewrite_rc=$?
+set -e
+check "pushInsteadOf destination is refused" "$rewrite_rc" 1
+if grep -Fq 'origin push destination does not match release repository test/fork' "$tmp/rewrite-release.out"; then
+  echo 'ok   rewrite fixture validates the effective push destination'
+else
+  echo 'FAIL rewrite fixture did not validate the effective push destination'
+  fail=1
+fi
+check "rewritten destination does not create tag" "$(git ls-remote "$release_remote" "refs/tags/$rewrite_tag" | wc -l | tr -d ' ')" 0
 exit $fail
