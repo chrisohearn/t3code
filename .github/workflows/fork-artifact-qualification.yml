@@ -74,11 +74,12 @@ jobs:
           reusable_workflow_blob=$(git rev-parse "$CALLER_WORKFLOW_SHA:$reusable_workflow_path")
           source_reusable_workflow_blob=$(git rev-parse "$source_sha:$reusable_workflow_path")
           for workflow_ref in "$CALLER_WORKFLOW_SHA" "$source_sha"; do
-            if ! git show "$workflow_ref:$reusable_workflow_path" | grep -Fq 'name: Restore web asset manifest'; then
+            workflow_contents=$(git show "$workflow_ref:$reusable_workflow_path")
+            if ! grep -F 'name: Restore web asset manifest' <<<"$workflow_contents" >/dev/null; then
               echo "$workflow_ref:$reusable_workflow_path lacks the required web-manifest restore step" >&2
               exit 1
             fi
-            if ! git show "$workflow_ref:$reusable_workflow_path" | grep -Fq 'mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"'; then
+            if ! grep -F 'mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"' <<<"$workflow_contents" >/dev/null; then
               echo "$workflow_ref:$reusable_workflow_path does not restore the staged manifest at the CLI archive path" >&2
               exit 1
             fi
