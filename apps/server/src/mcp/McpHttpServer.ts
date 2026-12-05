@@ -50,6 +50,7 @@ import {
 } from "@t3tools/contracts";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { isDirectNumericLoopbackRequest } from "../auth/utils.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -90,6 +91,9 @@ import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { makeManagedSettlementToolkit } from "./ManagedSettlementMcp.ts";
+import { loadManagedSettlementSidecar } from "./ManagedSettlementSidecar.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -449,6 +453,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     return {
       ...limited,
+      ...(isDirectNumericLoopbackRequest(request) ? { directLoopback: true as const } : {}),
       linkedEnvironments,
       ...(mcpSessionId === undefined ? {} : { connection: Hash.string(mcpSessionId).toString(16) }),
       agentFeedback,
@@ -1720,6 +1725,19 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     ),
   );
 
+const layerManagedSettlement = Layer.unwrap(
+  Effect.gen(function* () {
+    const host = yield* loadManagedSettlementSidecar;
+    if (host === null) return Layer.empty;
+    const orchestrator = yield* OrchestratorV2;
+    const { toolkit, handlers } = makeManagedSettlementToolkit({
+      ...host,
+      reconcile: orchestrator.reconcileManagedSettlement,
+    });
+    return toolkitRegistration(toolkit, handlers);
+  }),
+);
+
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   McpServer.resource({
@@ -1732,6 +1750,7 @@ export const layerTools = Layer.mergeAll(
   toolkitRegistration(BridgeToolkit, BridgeHandlers.layer).pipe(
     Layer.provide(BridgeStatusService.layer),
   ),
+  layerManagedSettlement,
   layerLedgerToolkit,
   layerPresetToolkit,
   layerPreviewToolkit,

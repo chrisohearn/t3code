@@ -250,6 +250,11 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  reconcileSettlementAttempt,
+  type ManagedSettlementBinding,
+  type ManagedSettlementReconciliation,
+} from "./SettlementJournal.ts";
 import * as ServiceChangeAdmission from "../serviceChangeAdmission.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -443,6 +448,10 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  readonly reconcileManagedSettlement: <E, R>(
+    binding: ManagedSettlementBinding,
+    validateFence: (binding: ManagedSettlementBinding) => Effect.Effect<boolean, E, R>,
+  ) => Effect.Effect<ManagedSettlementReconciliation, never, R>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -17784,6 +17793,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
+    managedSequence?: number,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -17837,11 +17847,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const expectedThreadSequence =
-      command.type === "thread.settle" || command.type === "thread.auto-settle"
+      managedSequence ??
+      (command.type === "thread.settle" || command.type === "thread.auto-settle"
         ? yield* eventSink
             .latestSequence({ threadId: command.threadId })
             .pipe(mapDispatchError(command))
-        : undefined;
+        : undefined);
     const plan = yield* dispatchOnce(command, sideChatIds).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
@@ -18739,6 +18750,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
 
+  const reconcileManagedSettlement: OrchestratorV2Shape["reconcileManagedSettlement"] = (
+    binding,
+    validateFence,
+  ) => {
+    const expected = Number(binding.expectedNativeRevision);
+    if (
+      !Number.isSafeInteger(expected) ||
+      expected < 0 ||
+      String(expected) !== binding.expectedNativeRevision
+    ) {
+      return Effect.succeed({ status: "pending" } as const);
+    }
+    return reconcileSettlementAttempt({
+      binding,
+      validateFence,
+      withDispatchLock: (effect) => threadDispatch.withLock(binding.threadId, effect),
+      dispatch: Effect.fn("orchestrationV2.dispatchManagedSettlement")(function* () {
+        const ids = { threadId: binding.threadId, commandId: binding.commandId };
+        const command =
+          binding.commandType === "thread.auto-settle"
+            ? { ...ids, type: binding.commandType, snapshotAt: yield* DateTime.now }
+            : { ...ids, type: binding.commandType };
+        return yield* ServiceChangeAdmission.withAdmissionAt(
+          config.baseDir,
+          dispatchWithReceiptEffect(command, [], undefined, expected),
+        );
+      }),
+    }).pipe(
+      Effect.provideService(CommandReceiptStoreV2, commandReceipts),
+      Effect.provideService(EventSinkV2, eventSink),
+    );
+  };
+
   return OrchestratorV2.of({
     resumeQueuedRuns,
     recoverDelegatedTasks,
@@ -18754,6 +18798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceiptWithAdmission,
+    reconcileManagedSettlement,
     skipProviderFailover: Effect.fn("OrchestratorV2.skipProviderFailover")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
