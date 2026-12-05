@@ -35,7 +35,7 @@ export const LedgerToolkit = Toolkit.make(
   Tool.make("portfolio_status", {
     ...common,
     description:
-      "Open ledger rows with owner thread run, pending requests, result excerpt, staleWorker (no run for 24h), and flapping (>3 open/blocked flips in 24h). Flags grant no restart permission. Default 10 rows; nextCursor paginates.",
+      "Run, request, excerpt, stale/flap per row. ADR 0020 freezes historical rows; current work now: dot-t3code-mcp. Ever-approved rows remain authoritative in T3. 10; nextCursor.",
     parameters: PortfolioStatusInput,
     success: PortfolioStatusResult,
   })
@@ -51,7 +51,7 @@ export const LedgerToolkit = Toolkit.make(
   Tool.make("ledger_query", {
     ...common,
     description:
-      "Read compact work ledger rows by status, ownerKind, ownerName, waitReason, due, approved or updatedSince (inclusive). Ordered by key; continue with nextCursor. Default 25 rows.",
+      "Read rows by status, ownerKind, ownerName, waitReason, due, approved or updatedSince. ADR 0020 freezes historical rows; current work: dot-t3code-mcp. Ever-approved rows remain authoritative in T3. Ordered; cursor; 25 default.",
     parameters: WorkLedgerQueryInput,
     success: WorkLedgerQueryResult,
   })
