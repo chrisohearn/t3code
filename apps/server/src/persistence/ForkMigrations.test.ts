@@ -233,6 +233,61 @@ describe("fork migrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("reject a gap below the recorded fork head even with nothing pending", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const changesBefore = yield* sql<{
+        readonly changes: number;
+      }>`SELECT total_changes() AS changes`;
+      const before = [yield* upstreamHistory, yield* forkHistory];
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
+      assert.deepStrictEqual(
+        yield* sql<{ readonly changes: number }>`SELECT total_changes() AS changes`,
+        changesBefore,
+      );
+      assert.deepStrictEqual([yield* upstreamHistory, yield* forkHistory], before);
+
+      const [gapId, gapName] = forkMigrationManifest.at(-2)!;
+      yield* sql`DELETE FROM ${sql(FORK_MIGRATIONS_TABLE)} WHERE migration_id = ${gapId}`;
+      const gapped = [yield* upstreamHistory, yield* forkHistory];
+      assert.isFalse(yield* hasPendingMigrations());
+
+      const exit = yield* Effect.exit(runMigrations());
+
+      assert.isTrue(Exit.isFailure(exit));
+      assert.include(String(exit), `${gapId}_${gapName} (recorded: nothing)`);
+      assert.deepStrictEqual([yield* upstreamHistory, yield* forkHistory], gapped);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("reject a gapped fork history before applying pending upstream migrations", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const latestUpstreamId = migrationManifest.at(-1)![0];
+      yield* runMigrations({ toMigrationInclusive: latestUpstreamId - 1 });
+      yield* sql`
+        CREATE TABLE ${sql(FORK_MIGRATIONS_TABLE)} (
+          migration_id integer PRIMARY KEY NOT NULL,
+          created_at datetime NOT NULL DEFAULT current_timestamp,
+          name VARCHAR(255) NOT NULL
+        )
+      `;
+      const [gapId, gapName] = forkMigrationManifest.at(-2)!;
+      for (const [id, name] of forkMigrationManifest.filter(([id]) => id !== gapId)) {
+        yield* sql`INSERT INTO ${sql(FORK_MIGRATIONS_TABLE)} (migration_id, name) VALUES (${id}, ${name})`;
+      }
+      const before = yield* upstreamHistory;
+
+      const exit = yield* Effect.exit(runMigrations());
+
+      assert.isTrue(Exit.isFailure(exit));
+      assert.include(String(exit), `${gapId}_${gapName} (recorded: nothing)`);
+      assert.deepStrictEqual(yield* upstreamHistory, before);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it("leave rows alone where upstream has the same migration", () => {
     const [id, name] = forkMigrationManifest[0]!;
     assert.deepStrictEqual(legacyForkRows([{ id: 500, name }], [[500, name]]), []);

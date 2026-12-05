@@ -11,6 +11,7 @@ import {
 } from "@t3tools/shared/databaseMigrationLog";
 import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
 import {
+  assertForkHistoryIntact,
   hasPendingForkMigrations,
   repairForkMigrationHistory,
   runForkMigrations,
@@ -359,6 +360,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   const repairedForkMigrations = forkMigrationsPending
     ? yield* repairForkMigrationHistory(migrationManifest)
     : [];
+  yield* assertForkHistoryIntact();
   if (includesV2) {
     yield* assertV2MigrationsCanRun(toMigrationInclusive);
   }
