@@ -25,12 +25,73 @@ export function isThreadWorking(thread: WorkingThreadInput): boolean {
   return (runtime.activityStartedAt ?? activeRun?.startedAt) != null;
 }
 
+type InboxAttentionInput = WorkingThreadInput &
+  Partial<Pick<EnvironmentThreadShell, "pendingGuestMessageCount">>;
+
+function hasInboxAttention(thread: InboxAttentionInput): boolean {
+  return (
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.pendingSubagentRequest != null ||
+    thread.hasActionableProposedPlan ||
+    (thread.pendingGuestMessageCount ?? 0) > 0
+  );
+}
+
+export function inboxMergeWake(
+  thread: InboxAttentionInput &
+    Partial<Pick<EnvironmentThreadShell, "pullRequests" | "settledOverride" | "pinnedAt">>,
+) {
+  if (
+    isThreadWorking(thread) ||
+    hasInboxAttention(thread) ||
+    thread.pinnedAt != null ||
+    thread.settledOverride === "settled"
+  )
+    return undefined;
+  return thread.pullRequests?.find(
+    (link) => link.watch?.until === "merged" && link.snapshot?.state === "open",
+  );
+}
+
+type InboxSnoozeInput = Parameters<typeof inboxMergeWake>[0] &
+  Parameters<typeof effectiveSnoozed>[0] &
+  Partial<Pick<EnvironmentThreadShell, "limitRecovery" | "archivedAt">>;
+
+function hasArmedRecoveryWake(thread: InboxSnoozeInput, now: string): boolean {
+  const recovery = thread.limitRecovery;
+  const run = thread.latestRun;
+  if (
+    recovery?.autoResume !== true ||
+    thread.archivedAt != null ||
+    thread.settledOverride === "settled" ||
+    hasInboxAttention(thread) ||
+    thread.runtime?.activeRunId != null ||
+    thread.runtime?.lastErrorClass !== "usage_limit" ||
+    run?.status !== "failed" ||
+    recovery.runId !== run.runId ||
+    recovery.resetAt !== thread.runtime.usageLimitResetAt
+  )
+    return false;
+
+  const reset = Date.parse(recovery.resetAt);
+  return (
+    reset > Date.parse(now) &&
+    reset > Date.parse(run.completedAt ?? thread.runtime.updatedAt) &&
+    thread.snoozedUntil != null &&
+    Date.parse(thread.snoozedUntil) === reset
+  );
+}
+
 export function isInboxThreadSnoozed(
-  thread: WorkingThreadInput & Parameters<typeof effectiveSnoozed>[0],
+  thread: InboxSnoozeInput,
   options: { readonly now: string; readonly workingShelfEnabled: boolean },
 ): boolean {
   return (
-    !(options.workingShelfEnabled && isThreadWorking(thread)) && effectiveSnoozed(thread, options)
+    !(options.workingShelfEnabled && isThreadWorking(thread)) &&
+    (effectiveSnoozed(thread, options) ||
+      hasArmedRecoveryWake(thread, options.now) ||
+      inboxMergeWake(thread) !== undefined)
   );
 }
 
