@@ -264,6 +264,8 @@ interface ScheduledTaskRow {
   readonly webhook_secret: string | null;
 }
 
+const encodeOccurrenceRequest = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 interface LastRunRow {
   readonly task_id: string;
   readonly last_run_at: string;
@@ -296,10 +298,9 @@ export class ScheduledTaskService extends Context.Service<
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     /** Recent failures and missed runs, for tasks that have any. Read on demand, never streamed. */
-    readonly reliability: () => Effect.Effect<
-      ReadonlyArray<ScheduledTaskReliability>,
-      ScheduledTaskError
-    >;
+    readonly reliability: (
+      tasks?: ReadonlyArray<ScheduledTask>,
+    ) => Effect.Effect<ReadonlyArray<ScheduledTaskReliability>, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
@@ -1353,18 +1354,9 @@ export const layer = Layer.effect(
         message_id: string;
         thread_id: string;
         run_status: string | null;
-        original_run_id: string | null;
-        originating_task_id: string | null;
         requires_output: number | null;
       }>`
         SELECT m.message_id, m.thread_id, r.status AS run_status,
-          (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(original.run_id) END
-            FROM orchestration_v2_projection_runs original
-            WHERE original.thread_id = m.thread_id
-              AND json_extract(original.payload_json, '$.userMessageId') = m.message_id
-          ) AS original_run_id,
-          CASE WHEN m.role = 'user' THEN json_extract(m.payload_json, '$.scheduledTaskId') END
-            AS originating_task_id,
           json_type(r.payload_json, '$.outputSchema') = 'object' AS requires_output
         FROM orchestration_v2_projection_messages m
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
@@ -1376,40 +1368,72 @@ export const layer = Layer.effect(
       `.pipe(NodeSqliteClient.readOnly);
     });
 
-    const readLastFailedOccurrence = Effect.fn("ScheduledTaskService.readLastFailedOccurrence")(
-      function* (task: ScheduledTask) {
-        const unknown = { status: "unknown", startedAt: task.lastRunAt } as const;
-        const [row] = yield* sql<LastRunRow>`
-          SELECT task_id, last_run_at, last_run_status, last_run_error, last_run_webhook_delivery_id
-          FROM scheduled_tasks
-          WHERE task_id = ${task.id} AND last_run_at = ${task.lastRunAt} AND last_run_status = 'failed'
-            AND json_extract(schedule_json, '$.type') = 'once'
+    const readLastFailedOccurrences = Effect.fn("ScheduledTaskService.readLastFailedOccurrences")(
+      function* (tasks: ReadonlyArray<ScheduledTask>) {
+        const requested = yield* encodeOccurrenceRequest(
+          tasks.map((task) => [
+            task.id,
+            task.lastRunAt,
+            task.lastRunAt === null ? null : String(Date.parse(task.lastRunAt)),
+          ]),
+        );
+        const rows = yield* sql<{
+          task_id: string;
+          last_run_at: string;
+          delivery_id: string | null;
+          message_id: string;
+          thread_id: string;
+          original_run_id: string;
+        }>`
+          WITH occurrences AS (
+            SELECT t.task_id, t.last_run_at, t.last_run_webhook_delivery_id AS delivery_id,
+              'scheduled-task-message:' || t.task_id || ':' AS prefix,
+              requested.value ->> 2 AS started_ms
+            FROM json_each(${requested}) requested
+            JOIN scheduled_tasks t
+              ON t.task_id = (requested.value ->> 0) AND t.last_run_at = (requested.value ->> 1)
+            WHERE t.last_run_status = 'failed' AND json_extract(t.schedule_json, '$.type') = 'once'
+          ),
+          matches AS (
+            SELECT o.task_id, o.last_run_at, o.delivery_id, m.message_id, m.thread_id,
+              m.role, m.payload_json
+            FROM occurrences o
+            JOIN orchestration_v2_projection_messages m ON m.message_id IN (
+              CASE WHEN o.delivery_id IS NULL THEN o.prefix || o.started_ms || ':scheduled'
+                ELSE o.prefix || 'webhook:' || o.delivery_id END,
+              CASE WHEN o.delivery_id IS NULL THEN o.prefix || o.started_ms || ':manual' END
+            )
+            GROUP BY o.task_id
+            HAVING COUNT(*) = 1
+          )
+          SELECT m.task_id, m.last_run_at, m.delivery_id, m.message_id, m.thread_id,
+            MIN(r.run_id) AS original_run_id
+          FROM matches m
+          JOIN orchestration_v2_projection_runs r ON r.thread_id = m.thread_id
+            AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+          WHERE m.role = 'user' AND json_extract(m.payload_json, '$.scheduledTaskId') = m.task_id
+          GROUP BY m.task_id
+          HAVING COUNT(*) = 1
         `.pipe(NodeSqliteClient.readOnly);
-        if (row === undefined) return unknown;
-        const matches = yield* lookupOccurrence(row);
-        const [found] = matches;
-        if (
-          matches.length !== 1 ||
-          found?.original_run_id == null ||
-          found.originating_task_id !== row.task_id
-        )
-          return unknown;
-        const deliveryId = row.last_run_webhook_delivery_id;
-        const trigger =
-          deliveryId !== null
-            ? "webhook"
-            : found.message_id.endsWith(":manual")
-              ? "manual"
-              : "scheduled";
-        return {
-          status: "known",
-          startedAt: row.last_run_at,
-          trigger,
-          ...(deliveryId === null ? {} : { deliveryId }),
-          threadId: ThreadId.make(found.thread_id),
-          messageId: MessageId.make(found.message_id),
-          runId: RunId.make(found.original_run_id),
-        } as const;
+        return new Map(
+          rows.map((row) => [
+            row.task_id,
+            {
+              status: "known",
+              startedAt: row.last_run_at,
+              trigger:
+                row.delivery_id !== null
+                  ? "webhook"
+                  : row.message_id.endsWith(":manual")
+                    ? "manual"
+                    : "scheduled",
+              ...(row.delivery_id === null ? {} : { deliveryId: row.delivery_id }),
+              threadId: ThreadId.make(row.thread_id),
+              messageId: MessageId.make(row.message_id),
+              runId: RunId.make(row.original_run_id),
+            } as const,
+          ]),
+        );
       },
     );
 
@@ -1980,17 +2004,26 @@ export const layer = Layer.effect(
     const reliability: ScheduledTaskService["Service"]["reliability"] = Effect.fn(
       "ScheduledTaskService.reliability",
     )(
-      function* () {
-        const tasks = yield* listRows();
+      function* (scope?: ReadonlyArray<ScheduledTask>) {
+        const tasks = scope ?? (yield* listRows());
+        if (tasks.length === 0) return [];
         const entries = new Map(
           (yield* readTaskReliability(tasks, yield* localNow)).map((entry) => [
             entry.taskId,
             entry,
           ]),
         );
-        for (const task of tasks) {
-          if (task.schedule.type !== "once" || task.lastRunStatus !== "failed") continue;
-          const lastFailedOccurrence = yield* readLastFailedOccurrence(task);
+        const failing =
+          scope?.filter(
+            (task) => task.schedule.type === "once" && task.lastRunStatus === "failed",
+          ) ?? [];
+        if (failing.length === 0) return [...entries.values()];
+        const occurrences = yield* readLastFailedOccurrences(failing);
+        for (const task of failing) {
+          const lastFailedOccurrence = occurrences.get(task.id) ?? {
+            status: "unknown" as const,
+            startedAt: task.lastRunAt,
+          };
           entries.set(task.id, { ...entries.get(task.id), taskId: task.id, lastFailedOccurrence });
         }
         return [...entries.values()];

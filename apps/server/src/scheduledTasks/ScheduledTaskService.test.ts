@@ -26,6 +26,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -1217,14 +1218,28 @@ it.effect("reads only the persisted last failed one-shot occurrence without disp
         ...(deliveryId === null ? {} : { deliveryId }),
       });
     }
-    const read = service
-      .reliability()
-      .pipe(
+    const { tasks } = yield* service.list();
+    let occurrenceQueries = 0;
+    const readScoped = (scope: typeof tasks) =>
+      service.reliability(scope).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          if (statement.compile()[0].includes("WITH occurrences AS")) occurrenceQueries += 1;
+          return Effect.succeed(statement);
+        }),
         Effect.map(
           (entries) => new Map(entries.map((entry) => [entry.taskId, entry.lastFailedOccurrence])),
         ),
       );
+    const read = readScoped(tasks);
     assert.deepEqual(yield* read, expected);
+    assert.equal(occurrenceQueries, 1);
+    assert.deepEqual(
+      yield* readScoped(tasks.filter((task) => task.id === "task:manual")),
+      new Map([["task:manual", expected.get("task:manual")]]),
+    );
+    assert.equal(occurrenceQueries, 2);
+    assert.deepEqual(yield* readScoped([]), new Map());
+    assert.equal(occurrenceQueries, 2);
     assert.deepEqual(yield* read, expected);
     // Two persisted dispatch kinds for one start do not establish either identity.
     yield* addRun("task:scheduled", `${Date.parse(startedAt)}:manual`, 3);

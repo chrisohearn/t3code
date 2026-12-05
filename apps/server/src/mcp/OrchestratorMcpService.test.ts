@@ -4719,6 +4719,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       reliability: ReadonlyArray<ScheduledTaskReliability> = [],
       /** Stores each keyed create under the id its key derives, as the real service does. */
       created?: Ref.Ref<ReadonlyArray<ScheduledTask>>,
+      observedReliabilityScopes?: Ref.Ref<ReadonlyArray<ReadonlyArray<ScheduledTaskId>>>,
     ) =>
       OrchestratorMcpService.layer.pipe(
         Layer.provide(layerClientThreads),
@@ -4754,7 +4755,16 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
             Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-              reliability: () => Effect.succeed(reliability),
+              reliability: (scope) =>
+                Effect.gen(function* () {
+                  if (observedReliabilityScopes !== undefined && scope !== undefined) {
+                    yield* Ref.update(observedReliabilityScopes, (scopes) => [
+                      ...scopes,
+                      scope.map((task) => task.id),
+                    ]);
+                  }
+                  return reliability;
+                }),
               list: () =>
                 created === undefined
                   ? Effect.succeed({ tasks })
@@ -4874,6 +4884,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     it.effect("lists only the named task within the requested project", () =>
       Effect.gen(function* () {
         const upserted = yield* Ref.make(0);
+        const scopes = yield* Ref.make<ReadonlyArray<ReadonlyArray<ScheduledTaskId>>>([]);
         const first = task({});
         const second = task({ id: ScheduledTaskId.make("scheduled-task:second") });
         const elsewhere = task({
@@ -4881,7 +4892,9 @@ describe("OrchestratorMcpService provider resolution", () => {
           projectId: ProjectId.make("project:elsewhere"),
         });
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
-          Effect.provide(service([first, second, elsewhere], null, upserted)),
+          Effect.provide(
+            service([first, second, elsewhere], null, upserted, first, [], undefined, scopes),
+          ),
         );
         const ids = (input: OrchestratorMcpListScheduledTasksInput) =>
           mcp
@@ -4889,6 +4902,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             .pipe(Effect.map(({ tasks }) => tasks.map((summary) => summary.scheduledTaskId)));
         assert.deepEqual(yield* ids({ scheduledTaskId: second.id }), [second.id]);
         assert.deepEqual(yield* ids({ projectId, scheduledTaskId: elsewhere.id }), []);
+        assert.deepEqual(yield* Ref.get(scopes), [[second.id], []]);
       }),
     );
 
