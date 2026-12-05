@@ -1084,6 +1084,55 @@ for path in sys.argv[1:]:
   grep -q 'runs=1' "$root/snapshot-fenced-census.out" || fail 'post-drain census omitted the admitted preparing run'
   sqlite3 "$DB" "delete from orchestration_v2_projection_runs;"
 
+  write_hold 'fixture original hold'
+  mkdir -p "$GUARD_STATE/snapshot-receipts" && chmod 700 "$GUARD_STATE/snapshot-receipts"
+  printf '{"operationId":"conflicting-op","snapshotPoint":"prior-point"}\n' >"$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  chmod 600 "$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  if cmd_queue_snapshot conflicting-op requested-point >/dev/null 2>&1; then fail 'queue reused an operation ID with a receipt for another point'; fi
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'incompatible receipt occupied the queue slot'
+  cmd_queue_snapshot fresh-after-conflict before-stock-switch >/dev/null || fail 'fresh request could not use the queue after incompatible admission'
+  [[ "$(jq -r '.operationId' "$SNAPSHOT_QUEUE")" == fresh-after-conflict ]] || fail 'fresh request was not written after incompatible admission'
+  write_hold 'fixture replacement after incompatible admission'
+  cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate fresh queue after the hold changed'
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'fresh queue remained after its hold changed'
+  pass 'queued snapshot admission rejects a mismatched receipt without consuming the queue slot'
+
+  write_hold 'fixture original hold'
+  cmd_queue_snapshot stale-queue before-stock-switch >/dev/null
+  write_hold 'fixture replacement hold'
+  cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate stale queue'
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'stale queued request still exists'
+  [[ ! -s "$root/snapshot-svc" ]] || fail 'stale queued request touched the service'
+  cmd_queue_snapshot hold-race before-stock-switch >/dev/null
+  (
+    original_idle_receipt=$(declare -f snapshot_receipt_set_idle_evidence | sed '1s/snapshot_receipt_set_idle_evidence/original_idle_receipt/')
+    eval "$original_idle_receipt"
+    snapshot_receipt_set_idle_evidence() {
+      original_idle_receipt "$@" && write_hold 'fixture hold changed at stop boundary'
+    }
+    if cmd_update >"$root/snapshot-hold-race.out" 2>&1; then fail 'changed hold passed final stop boundary'; fi
+  ) || fail 'queued snapshot did not fence the stop against a concurrent hold replacement'
+  grep -q 'hold changed before stop' "$root/snapshot-hold-race.out" || fail 'did not exercise the final hold check'
+  [[ ! -s "$root/snapshot-svc" ]] || fail 'hold replacement caused a service effect'
+  cmd_update >/dev/null || fail 'timer did not retire the invalidated request'
+  write_hold 'fixture replacement hold'
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null || fail 'queue replay was not idempotent'
+  if cmd_queue_snapshot competing before-stock-switch >/dev/null 2>&1; then fail 'queue accepted a second request'; fi
+  sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('queued-busy','thread','preparing','2026-11-27T00:00:00.000Z',null,'{}');"
+  if cmd_update >/dev/null 2>&1; then fail 'queued snapshot was not deferred while busy'; fi
+  [[ -f "$SNAPSHOT_QUEUE" && ! -s "$root/snapshot-svc" ]] || fail 'busy queue was lost or touched the service'
+  sqlite3 "$DB" "delete from orchestration_v2_projection_runs;"
+  cmd_update >"$root/snapshot-out" || fail 'timer did not finish its queued snapshot'
+  [[ ! -e "$SNAPSHOT_QUEUE" && "$(cat "$AUTO_HOLD")" == 'fixture replacement hold' ]] || fail 'timer did not retire only the queue'
+  # A retry after the worker has completed but before it removed the queue must
+  # return the existing receipt, even if another hold replaced the original.
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null
+  write_hold 'fixture hold after completed capture'
+  cmd_update >"$root/snapshot-out" || fail 'timer did not reconcile the completed receipt'
+  [[ ! -e "$SNAPSHOT_QUEUE" && "$(cat "$AUTO_HOLD")" == 'fixture hold after completed capture' ]] ||
+    fail 'completed receipt did not retire only the queue'
+
   cmd_snapshot snapshot-op before-stock-switch >"$root/snapshot-out" || fail 'snapshot-only command failed in the isolated service fixture'
   out=$(cat "$root/snapshot-out")
   receipt="$GUARD_STATE/snapshot-receipts/snapshot-op.json"

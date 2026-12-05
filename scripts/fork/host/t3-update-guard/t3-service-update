@@ -8,6 +8,7 @@
 #   t3-service-update snapshot <operation-id> <snapshot-point>
 GUARD="$HOME/.local/libexec/t3-update-guard/guard"
 case "${1:-}" in
+  queue-snapshot) shift; exec "$GUARD" queue-snapshot "$@" ;;
   status) exec "$GUARD" status ;;
   resume) exec "$GUARD" resume ;;
   snapshot)
