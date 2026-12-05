@@ -103,8 +103,23 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: node scripts/update-release-package-versions.ts "$VERSION"
 
+      # Older immutable release tags lack build:desktop:bundle and use the
+      # full desktop build, which compiles the Linux browser secret helper.
+      - name: Check bundle-only build support
+        id: bundle_build
+        run: |
+          script="$(node -p "require('./package.json').scripts['build:desktop:bundle'] ? 'build:desktop:bundle' : 'build:desktop'")"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+
+      - if: steps.bundle_build.outputs.script == 'build:desktop'
+        uses: ./.github/actions/setup-apt-mirrors
+
+      - name: Install browser secret helper build libraries
+        if: steps.bundle_build.outputs.script == 'build:desktop'
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+
       - name: Build desktop bundle
-        run: vp run build:desktop:bundle
+        run: vp run ${{ steps.bundle_build.outputs.script }}
 
       - name: Stage web asset manifest
         shell: bash
@@ -119,8 +134,8 @@ jobs:
         with:
           name: js-bundle
           path: |
-            apps/server/dist/**
-            apps/desktop/dist-electron/**
+            apps/server/dist
+            apps/desktop/dist-electron
           if-no-files-found: error
           compression-level: 1
 
