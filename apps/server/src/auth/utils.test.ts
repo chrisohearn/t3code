@@ -1,6 +1,25 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveAuthClientMetadata, resolveSessionCookieName } from "./utils.ts";
+import {
+  deriveAuthClientMetadata,
+  isDirectNumericLoopbackRequest,
+  resolveSessionCookieName,
+} from "./utils.ts";
+
+it("requires a numeric loopback host, loopback peer, and no proxy headers", () => {
+  const input = (host: string, remoteAddress: string, forwarded?: string) =>
+    ({
+      headers: { host, ...(forwarded === undefined ? {} : { "x-forwarded-for": forwarded }) },
+      source: { remoteAddress },
+    }) as never;
+  expect(isDirectNumericLoopbackRequest(input("127.0.0.1:3773", "::ffff:127.0.0.1"))).toBe(true);
+  expect(isDirectNumericLoopbackRequest(input("[::1]:3773", "::1"))).toBe(true);
+  expect(isDirectNumericLoopbackRequest(input("localhost:3773", "127.0.0.1"))).toBe(false);
+  expect(isDirectNumericLoopbackRequest(input("127.0.0.1:3773", "192.0.2.1"))).toBe(false);
+  expect(isDirectNumericLoopbackRequest(input("127.0.0.1:3773", "127.0.0.1", "127.0.0.1"))).toBe(
+    false,
+  );
+});
 
 describe("deriveAuthClientMetadata", () => {
   it("labels Electron user agents as Electron instead of Chrome", () => {

@@ -9416,6 +9416,56 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("reconciles managed settlement against the enrolled native sequence", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("managed-settlement-thread");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("managed-settlement-create"),
+        threadId,
+        projectId: ProjectId.make("managed-settlement-project"),
+        title: "Managed settlement",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: "/tmp/managed-settlement",
+      });
+      const binding = {
+        commandId: CommandId.make("managed-settlement-stale"),
+        threadId,
+        commandType: "thread.settle" as const,
+        environmentId: "local",
+        attemptId: "attempt",
+        fenceId: "fence",
+        expectedNativeRevision: "0",
+        expectedRosterRevision: { source: 1, fingerprint: "roster" },
+      };
+      const validate = () => Effect.succeed(true);
+      assert.deepEqual(
+        yield* orchestrator.reconcileManagedSettlement(binding, () => Effect.succeed(false)),
+        { status: "pending" },
+      );
+      const stale = yield* orchestrator.reconcileManagedSettlement(binding, validate);
+      assert.equal(stale.status, "rejected");
+      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+      assert.deepEqual(yield* orchestrator.reconcileManagedSettlement(binding, validate), stale);
+
+      const valid = {
+        ...binding,
+        commandId: CommandId.make("managed-settlement-current"),
+        expectedNativeRevision: String(yield* eventSink.latestSequence({ threadId })),
+      };
+      const committed = yield* orchestrator.reconcileManagedSettlement(valid, validate);
+      assert.equal(committed.status, "accepted");
+      assert.deepEqual(yield* orchestrator.reconcileManagedSettlement(valid, validate), committed);
+    }),
+  );
+
   it.effect("preserves a thread with an ACP incomplete outcome", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
