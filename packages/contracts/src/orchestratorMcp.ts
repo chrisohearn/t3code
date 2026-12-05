@@ -912,6 +912,20 @@ export const orchestratorMcpScheduledTaskRunStatus = (task: {
 }): OrchestratorMcpScheduledTaskRunStatus =>
   task.runInProgressSince === undefined ? task.lastRunStatus : "started";
 
+export const ScheduledTaskOccurrenceReceipt = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("unknown"), startedAt: Schema.NullOr(IsoDateTime) }),
+  Schema.Struct({
+    status: Schema.Literal("known"),
+    startedAt: IsoDateTime,
+    trigger: Schema.Literals(["scheduled", "manual", "webhook"]),
+    deliveryId: Schema.optionalKey(Schema.String),
+    threadId: ThreadId,
+    messageId: MessageId,
+    runId: RunId,
+  }),
+]);
+export type ScheduledTaskOccurrenceReceipt = typeof ScheduledTaskOccurrenceReceipt.Type;
+
 export const OrchestratorMcpScheduledTask = Schema.Struct({
   scheduledTaskId: ScheduledTaskId,
   title: Schema.String,
@@ -924,6 +938,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: OrchestratorMcpScheduledTaskRunStatus,
+  lastFailedOccurrence: Schema.optionalKey(ScheduledTaskOccurrenceReceipt),
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
       "Webhook bearer URL, returned only on task creation to callers allowed to run it. Lists and updates omit it; the user can copy it from Settings. Creation may omit it without T3 Connect remote access or run permission.",

@@ -2676,9 +2676,18 @@ const make = Effect.gen(function* () {
                 (input.scheduledTaskId === undefined || task.id === input.scheduledTaskId),
             )
             .map((task) => {
-              const { recentFailures, missedRun } = reliability.get(task.id) ?? {};
+              const { recentFailures, missedRun, lastFailedOccurrence } =
+                reliability.get(task.id) ?? {};
               return {
                 ...scheduledTaskSummary(task, false),
+                ...(task.schedule.type === "once" && task.lastRunStatus === "failed"
+                  ? {
+                      lastFailedOccurrence:
+                        lastFailedOccurrence?.startedAt === task.lastRunAt
+                          ? lastFailedOccurrence
+                          : { status: "unknown" as const, startedAt: task.lastRunAt },
+                    }
+                  : {}),
                 ...(recentFailures === undefined ? {} : { recentFailures }),
                 ...(missedRun === undefined ? {} : { missedRun }),
               };

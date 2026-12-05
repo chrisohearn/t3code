@@ -20,6 +20,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpListScheduledTasksInput,
+  OrchestratorMcpListScheduledTasksResult,
   type Project,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
@@ -90,6 +91,8 @@ import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+
+const encodeScheduledTaskList = Schema.encodeSync(OrchestratorMcpListScheduledTasksResult);
 
 const layerClientThreads = Layer.mock(McpClientThreads.McpClientThreads)({
   record: () => Effect.void,
@@ -4822,6 +4825,50 @@ describe("OrchestratorMcpService provider resolution", () => {
           ],
         );
       }),
+    );
+
+    it.effect(
+      "publishes an exact failed one-shot occurrence and rejects a newer attempt mismatch",
+      () =>
+        Effect.gen(function* () {
+          const upserted = yield* Ref.make(0);
+          const now = "2026-11-12T07:11:28.827Z";
+          const lastFailedOccurrence = {
+            status: "known" as const,
+            startedAt: now,
+            trigger: "manual" as const,
+            threadId: ThreadId.make("occurrence-thread"),
+            messageId: MessageId.make("occurrence-message"),
+            runId: RunId.make("occurrence-run"),
+          };
+          const failing = task({
+            schedule: { type: "once", runAt: "2026-11-12T07:00:00.000Z" },
+            lastRunStatus: "failed",
+            lastRunAt: now,
+          });
+          const stale = {
+            ...failing,
+            id: ScheduledTaskId.make("schedule:stale-receipt"),
+            lastRunAt: "2026-11-12T08:00:00.000Z",
+          };
+          const listed = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.flatMap((mcp) => mcp.listScheduledTasks(supervisedClient, { projectId })),
+            Effect.provide(
+              service([failing, stale], null, upserted, failing, [
+                { taskId: failing.id, lastFailedOccurrence },
+                { taskId: stale.id, lastFailedOccurrence },
+              ]),
+            ),
+          );
+          assert.deepEqual(
+            listed.tasks.map((entry) => entry.lastFailedOccurrence),
+            [lastFailedOccurrence, { status: "unknown", startedAt: stale.lastRunAt }],
+          );
+          assert.deepEqual(
+            encodeScheduledTaskList(listed).tasks.map((entry) => entry.lastFailedOccurrence),
+            [lastFailedOccurrence, { status: "unknown", startedAt: stale.lastRunAt }],
+          );
+        }),
     );
 
     it.effect("lists only the named task within the requested project", () =>

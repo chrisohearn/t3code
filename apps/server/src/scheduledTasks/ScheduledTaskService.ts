@@ -1341,10 +1341,7 @@ export const layer = Layer.effect(
         Effect.ensuring(clearPendingRun(taskId, startedAtIso).pipe(Effect.andThen(notifyChanged))),
       );
 
-    // The stored row holds no trace of a pending run, so after a restart each task's latest run is
-    // found again from its message id (see runTask's fireKey) and followed when its outcome is not
-    // recorded yet. A row whose message is gone is left as it is.
-    const resumeRunOutcome = Effect.fn("ScheduledTaskService.resumeRunOutcome")(function* (
+    const lookupOccurrence = Effect.fn("ScheduledTaskService.lookupOccurrence")(function* (
       row: LastRunRow,
     ) {
       const startedMs = Date.parse(row.last_run_at);
@@ -1352,13 +1349,22 @@ export const layer = Layer.effect(
         row.last_run_webhook_delivery_id !== null
           ? [`${row.task_id}:webhook:${row.last_run_webhook_delivery_id}`]
           : [`${row.task_id}:${startedMs}:scheduled`, `${row.task_id}:${startedMs}:manual`];
-      const [found] = yield* sql<{
+      return yield* sql<{
         message_id: string;
         thread_id: string;
         run_status: string | null;
+        original_run_id: string | null;
+        originating_task_id: string | null;
         requires_output: number | null;
       }>`
         SELECT m.message_id, m.thread_id, r.status AS run_status,
+          (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(original.run_id) END
+            FROM orchestration_v2_projection_runs original
+            WHERE original.thread_id = m.thread_id
+              AND json_extract(original.payload_json, '$.userMessageId') = m.message_id
+          ) AS original_run_id,
+          CASE WHEN m.role = 'user' THEN json_extract(m.payload_json, '$.scheduledTaskId') END
+            AS originating_task_id,
           json_type(r.payload_json, '$.outputSchema') = 'object' AS requires_output
         FROM orchestration_v2_projection_messages m
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
@@ -1366,8 +1372,54 @@ export const layer = Layer.effect(
           "m.message_id",
           fireKeys.map((key) => `scheduled-task-message:${key}`),
         )}
-        LIMIT 1
+        LIMIT 2
       `.pipe(NodeSqliteClient.readOnly);
+    });
+
+    const readLastFailedOccurrence = Effect.fn("ScheduledTaskService.readLastFailedOccurrence")(
+      function* (task: ScheduledTask) {
+        const unknown = { status: "unknown", startedAt: task.lastRunAt } as const;
+        const [row] = yield* sql<LastRunRow>`
+          SELECT task_id, last_run_at, last_run_status, last_run_error, last_run_webhook_delivery_id
+          FROM scheduled_tasks
+          WHERE task_id = ${task.id} AND last_run_at = ${task.lastRunAt} AND last_run_status = 'failed'
+            AND json_extract(schedule_json, '$.type') = 'once'
+        `.pipe(NodeSqliteClient.readOnly);
+        if (row === undefined) return unknown;
+        const matches = yield* lookupOccurrence(row);
+        const [found] = matches;
+        if (
+          matches.length !== 1 ||
+          found?.original_run_id == null ||
+          found.originating_task_id !== row.task_id
+        )
+          return unknown;
+        const deliveryId = row.last_run_webhook_delivery_id;
+        const trigger =
+          deliveryId !== null
+            ? "webhook"
+            : found.message_id.endsWith(":manual")
+              ? "manual"
+              : "scheduled";
+        return {
+          status: "known",
+          startedAt: row.last_run_at,
+          trigger,
+          ...(deliveryId === null ? {} : { deliveryId }),
+          threadId: ThreadId.make(found.thread_id),
+          messageId: MessageId.make(found.message_id),
+          runId: RunId.make(found.original_run_id),
+        } as const;
+      },
+    );
+
+    // The stored row holds no trace of a pending run, so after a restart each task's latest run is
+    // found again from its message id (see runTask's fireKey) and followed when its outcome is not
+    // recorded yet. A row whose message is gone is left as it is.
+    const resumeRunOutcome = Effect.fn("ScheduledTaskService.resumeRunOutcome")(function* (
+      row: LastRunRow,
+    ) {
+      const [found] = yield* lookupOccurrence(row);
       if (found === undefined) return;
       if (
         found.run_status === "completed" &&
@@ -1930,7 +1982,18 @@ export const layer = Layer.effect(
     )(
       function* () {
         const tasks = yield* listRows();
-        return yield* readTaskReliability(tasks, yield* localNow);
+        const entries = new Map(
+          (yield* readTaskReliability(tasks, yield* localNow)).map((entry) => [
+            entry.taskId,
+            entry,
+          ]),
+        );
+        for (const task of tasks) {
+          if (task.schedule.type !== "once" || task.lastRunStatus !== "failed") continue;
+          const lastFailedOccurrence = yield* readLastFailedOccurrence(task);
+          entries.set(task.id, { ...entries.get(task.id), taskId: task.id, lastFailedOccurrence });
+        }
+        return [...entries.values()];
       },
       Effect.provideService(SqlClient.SqlClient, sql),
       Effect.mapError((cause) =>

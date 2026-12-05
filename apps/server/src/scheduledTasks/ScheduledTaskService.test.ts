@@ -1150,6 +1150,94 @@ it.effect.each([
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("reads only the persisted last failed one-shot occurrence without dispatching", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const dueAt = "2026-11-12T17:00:00.000Z";
+    const earlier = "2026-11-12T17:44:47.869Z";
+    const startedAt = "2026-11-12T18:00:00.000Z";
+    const keys = [
+      { taskId: "task:scheduled", trigger: "scheduled", deliveryId: null },
+      { taskId: "task:manual", trigger: "manual", deliveryId: null },
+      { taskId: "task:webhook", trigger: "webhook", deliveryId: "delivery-1" },
+      { taskId: "task:lost", trigger: "scheduled", deliveryId: null },
+    ] as const;
+    const addRun = (taskId: string, key: string, ordinal: number) =>
+      Effect.gen(function* () {
+        const messageId = `scheduled-task-message:${taskId}:${key}`;
+        const threadId = `thread:${taskId}`;
+        const runId = `run:${messageId}`;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES (${messageId}, ${threadId}, 'run:promoted', 'user', 0, ${startedAt}, ${startedAt},
+            ${JSON.stringify({ scheduledTaskId: taskId })})
+      `;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES (${runId}, ${threadId}, ${ordinal}, 'codex', 'cancelled', ${startedAt},
+          ${JSON.stringify({ userMessageId: messageId })})
+      `;
+        return { messageId, threadId, runId };
+      });
+    const expected = new Map();
+    for (const { taskId, trigger, deliveryId } of keys) {
+      yield* insertRow(
+        sql,
+        {
+          id: taskId,
+          next: null,
+          enabled: 1,
+          status: "failed",
+          scheduleJson: JSON.stringify({ type: "once", runAt: dueAt }),
+        },
+        earlier,
+      );
+      yield* sql`
+        UPDATE scheduled_tasks SET last_run_at = ${startedAt},
+          last_run_webhook_delivery_id = ${deliveryId} WHERE task_id = ${taskId}
+      `;
+      yield* addRun(taskId, `${Date.parse(earlier)}:scheduled`, 1);
+      if (taskId === "task:lost") {
+        expected.set(taskId, { status: "unknown", startedAt });
+        continue;
+      }
+      const original = yield* addRun(
+        taskId,
+        deliveryId === null ? `${Date.parse(startedAt)}:${trigger}` : `webhook:${deliveryId}`,
+        2,
+      );
+      expected.set(taskId, {
+        status: "known",
+        startedAt,
+        trigger,
+        ...original,
+        ...(deliveryId === null ? {} : { deliveryId }),
+      });
+    }
+    const read = service
+      .reliability()
+      .pipe(
+        Effect.map(
+          (entries) => new Map(entries.map((entry) => [entry.taskId, entry.lastFailedOccurrence])),
+        ),
+      );
+    assert.deepEqual(yield* read, expected);
+    assert.deepEqual(yield* read, expected);
+    // Two persisted dispatch kinds for one start do not establish either identity.
+    yield* addRun("task:scheduled", `${Date.parse(startedAt)}:manual`, 3);
+    assert.deepEqual((yield* read).get("task:scheduled"), { status: "unknown", startedAt });
+  }).pipe(
+    Effect.provide(
+      followerLayer(Layer.mock(ThreadManagementService.ThreadManagementService)({})).pipe(
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+      ),
+    ),
+  ),
+);
+
 it.effect("a restart finds each trigger's run again and records how it ended", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

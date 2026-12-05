@@ -1,4 +1,4 @@
-import type { ScheduledTask } from "@t3tools/contracts";
+import type { ScheduledTask, ScheduledTaskOccurrenceReceipt } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -24,6 +24,7 @@ export interface ScheduledTaskReliability {
   readonly taskId: string;
   readonly recentFailures?: RecentRunFailures;
   readonly missedRun?: MissedScheduleRun;
+  readonly lastFailedOccurrence?: ScheduledTaskOccurrenceReceipt;
 }
 
 /** A scheduled run's message id is `scheduled-task-message:<taskId>:<startedAtMs>:<trigger>`. */
