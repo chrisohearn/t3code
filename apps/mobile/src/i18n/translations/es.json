@@ -8124,6 +8124,7 @@
       }
     ]
   ],
+  "eab40d551969dd1b": ["Frozen by ", ["_gt_1"], ["_gt_2"], ": ", ["_gt_3"]],
   "45fefda8ed839d5d": "No se pudo sincronizar el hilo.",
   "da591440b6b0d949": "No se pudo cargar la actividad anterior.",
   "716d2957c562c136": "El historial de trabajo cambió. Vuelve a cargarlo.",

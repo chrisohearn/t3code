@@ -1086,11 +1086,9 @@ export const layer = Layer.effect(
         return [true, next] as const;
       });
 
-    // Only while this run remains current, so a later dispatch or missed-run failure wins.
-    // A dispatch is recorded once accepted; the turn can still fail, so follow it (from the
-    // pending_outcome columns again after a restart). A one-time task whose turn completed at
-    // or after its runAt is spent, so it is removed; its thread stays. A paused task always
-    // has a NULL next_run_at, so that alone proves nothing.
+    // Follow accepted runs across restarts. A later dispatch or missed run takes precedence.
+    // A completed one-time run at or after runAt removes its schedule. Paused tasks also
+    // have no next_run_at, so that field alone cannot identify a spent schedule.
     const recordRunOutcome = Effect.fn("ScheduledTaskService.recordRunOutcome")(function* (
       taskId: ScheduledTaskId,
       startedAtIso: string,

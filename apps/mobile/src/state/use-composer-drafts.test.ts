@@ -210,6 +210,8 @@ import {
   resetComposerDraftsLoadState,
   restoreCloudComposerDrafts,
   retargetNewTaskDraft,
+  retargetSavedNewTaskDraft,
+  setStickyComposerModelSelection,
   setComposerDraftText,
   insertComposerDraftContext,
   rememberComposerDraftSelection,
@@ -220,7 +222,6 @@ import {
   updateComposerDraftSettings,
 } from "./use-composer-drafts";
 import { rememberModelOptions, withRememberedModelOptions } from "./use-model-option-memory";
-import { retainComposerAttachmentFileForPreview } from "../lib/composerAttachmentPreviewRetention";
 
 const DRAFT: ComposerDraft = {
   text: "hello",
