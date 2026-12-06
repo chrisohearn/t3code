@@ -2226,17 +2226,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         effectTypes: ["provider-turn.start"],
         reason: "provider start not under test",
       });
-      const queuedRunStarted = yield* orchestrator.streamDomainEvents.pipe(
-        Stream.filter(
-          (event) =>
-            event.type === "run.updated" &&
-            event.payload.id === queuedRun.id &&
-            event.payload.status !== "queued",
-        ),
-        Stream.take(1),
-        Stream.runDrain,
-        Effect.forkScoped,
-      );
+      const beforeCapture = yield* eventSink.latestSequence();
+      const queuedRunStarted = eventSink
+        .stream({ afterSequence: beforeCapture, eventType: "run.updated" })
+        .pipe(
+          Stream.map((stored) => stored.event),
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === queuedRun.id &&
+              event.payload.status !== "queued",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
       const captureEffectId = `effect:checkpoint.capture:${run.id}`;
       // The run-end reaction must see the capture in flight before it fails.
       const captureSeenInFlight = yield* Deferred.make<void>();
@@ -2296,7 +2299,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       assert.isTrue(
         yield* outbox.fail({ effectId: captureEffectId, workerId, error: "checkpoint not saved" }),
       );
-      yield* Fiber.join(queuedRunStarted);
+      yield* queuedRunStarted;
     }),
   );
 
