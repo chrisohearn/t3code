@@ -6006,6 +6006,11 @@ describe("orchestration v2 provider switching", () => {
     "immediate-fast-omitted",
     "immediate-different",
     "immediate-replaces-pick",
+    "delegate-pinned",
+    "delegate-pinned-deferred",
+    "delegate-unpinned",
+    "delegate-pinned-terminal-limit",
+    "delegate-unpinned-terminal-limit",
   ] as const)("keeps queued %s routing safe while its requested account is cooling", (kind) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6013,6 +6018,15 @@ describe("orchestration v2 provider switching", () => {
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const started = yield* Deferred.make<void>();
         const immediate = kind.startsWith("immediate");
+        const delegated = kind.startsWith("delegate");
+        const terminalLimit = kind.endsWith("terminal-limit");
+        const pinnedDelegate = kind.startsWith("delegate-pinned");
+        const resetAt = "2099-01-01T00:00:00.000Z";
+        const limitFailure = {
+          ...makeProviderFailure({ class: "usage_limit", message: "Account limit" }),
+          limitScope: "account" as const,
+          resetAt,
+        };
         const startsOnClaude = kind.startsWith("scheduled") || kind === "immediate-different";
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
@@ -6022,7 +6036,7 @@ describe("orchestration v2 provider switching", () => {
             modelSelection: CODEX_MODEL_SELECTION,
             responseByRunOrdinal: {},
             capturedTurns,
-            ...(!immediate && !startsOnClaude ? { holdFirstTurn: started } : {}),
+            ...(!immediate && !startsOnClaude && !delegated ? { holdFirstTurn: started } : {}),
           }),
           makeTestAdapter({
             instanceId: CLAUDE_MODEL_SELECTION.instanceId,
@@ -6032,6 +6046,14 @@ describe("orchestration v2 provider switching", () => {
             responseByRunOrdinal: {},
             capturedTurns,
             ...(kind.startsWith("scheduled") ? { holdFirstTurn: started } : {}),
+            ...(terminalLimit
+              ? {
+                  responseByRunOrdinal: { 1: "" },
+                  failedRunOrdinals: new Set([1]),
+                  failure: limitFailure,
+                  failedTerminalEvidence: { noWorkObserved: true, accountFailure: "usage_limit" },
+                }
+              : {}),
           }),
         ]);
         yield* Effect.gen(function* () {
@@ -6070,6 +6092,122 @@ describe("orchestration v2 provider switching", () => {
               },
             },
           );
+          if (delegated) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("command:cooling-delegate:parent"),
+              threadId,
+              messageId: MessageId.make("message:cooling-delegate:parent"),
+              text: "Delegate this task",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+            if (!terminalLimit) {
+              yield* cooldown.observe(CLAUDE_MODEL_SELECTION.instanceId, {
+                status: "failed",
+                failure: limitFailure,
+              });
+            }
+            const selection = {
+              ...CLAUDE_MODEL_SELECTION,
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const command = {
+              type: "delegated_task.request",
+              commandId: CommandId.make("command:cooling-delegate:child"),
+              parentThreadId: threadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: "Review the diff",
+              modelSelection: selection,
+              ...(pinnedDelegate ? { pinInitialModelSelection: true as const } : {}),
+              ...(kind === "delegate-pinned-deferred"
+                ? { workspaceStrategy: { type: "root" as const } }
+                : {}),
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "settled_only",
+              createdBy: "agent",
+              creationSource: "mcp",
+            } as const;
+            yield* orchestrator.dispatch(command);
+            yield* orchestrator.dispatch(command);
+            const parent = yield* orchestrator.getThreadProjection(threadId);
+            assert.lengthOf(parent.subagents, 1);
+            const child = yield* orchestrator.getThreadProjection(
+              parent.subagents[0]!.childThreadId!,
+            );
+            assert.lengthOf(child.runs, 1);
+            const originalRun = child.runs[0]!;
+            const expected = pinnedDelegate || terminalLimit ? selection : CODEX_MODEL_SELECTION;
+            assert.deepEqual(originalRun.modelSelection, expected);
+            assert.equal(originalRun.pinInitialModelSelection === true, pinnedDelegate);
+            if (kind === "delegate-pinned-deferred") {
+              assert.equal(child.runs[0]?.status, "preparing");
+              yield* orchestrator.dispatch({
+                type: "prepared-run.release",
+                commandId: CommandId.make("command:cooling-delegate:release"),
+                threadId: child.thread.id,
+                runId: child.runs[0]!.id,
+              });
+            }
+            yield* worker.drain();
+            if (terminalLimit && !pinnedDelegate) {
+              yield* orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.failoverOfRunId === originalRun.id &&
+                    event.payload.status === "completed",
+                ),
+                Stream.runHead,
+              );
+            }
+            const after = yield* waitForIdle(child.thread.id);
+            const delivered = (yield* Ref.get(capturedTurns)).filter(
+              (turn) => turn.threadId === child.thread.id,
+            );
+            assert.deepEqual(
+              delivered.map((turn) => turn.modelSelection),
+              terminalLimit && !pinnedDelegate ? [selection, CODEX_MODEL_SELECTION] : [expected],
+            );
+            if (terminalLimit) {
+              assert.equal(after.runs[0]?.status, "failed");
+              if (pinnedDelegate) {
+                assert.lengthOf(after.runs, 1);
+                assert.isUndefined(after.runs[0]?.failover);
+                assert.isTrue(
+                  after.turnItems.some(
+                    (item) =>
+                      item.runId === originalRun.id &&
+                      item.type === "error" &&
+                      item.failure?.class === "usage_limit" &&
+                      item.failure.resetAt === resetAt,
+                  ),
+                );
+                yield* orchestrator.dispatch({
+                  type: "thread.metadata.update",
+                  commandId: CommandId.make("command:cooling-delegate:arm-recovery"),
+                  threadId: child.thread.id,
+                  limitRecovery: { runId: originalRun.id, resetAt, autoResume: true, snooze: true },
+                });
+                const armed = yield* orchestrator.getThreadProjection(child.thread.id);
+                assert.strictEqual(armed.thread.limitRecovery?.runId, originalRun.id);
+                assert.strictEqual(armed.thread.limitRecovery?.resetAt, resetAt);
+                assert.isTrue(armed.thread.limitRecovery?.autoResume);
+                assert.deepEqual(armed.thread.snoozedUntil, DateTime.makeUnsafe(resetAt));
+                assert.lengthOf(armed.runs, 1);
+              } else {
+                assert.lengthOf(after.runs, 2);
+                assert.equal(after.runs[1]?.failoverOfRunId, originalRun.id);
+                assert.equal(after.runs[1]?.status, "completed");
+              }
+            }
+            return;
+          }
           if (immediate) {
             if (kind === "immediate-replaces-pick") {
               yield* orchestrator.dispatch({
@@ -6348,7 +6486,7 @@ describe("orchestration v2 provider switching", () => {
               {
                 settings: {
                   fallbackModelSelection:
-                    kind === "scheduled-explicit-current"
+                    kind === "scheduled-explicit-current" || delegated
                       ? CODEX_MODEL_SELECTION
                       : CLAUDE_MODEL_SELECTION,
                 },

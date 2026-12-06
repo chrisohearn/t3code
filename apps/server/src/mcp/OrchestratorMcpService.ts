@@ -3272,6 +3272,10 @@ const make = Effect.gen(function* () {
               task: taskPrompt(input),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
+              ...(delegateInput.target?.providerInstanceId !== undefined &&
+              delegateInput.target.model !== undefined
+                ? { pinInitialModelSelection: true as const }
+                : {}),
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),

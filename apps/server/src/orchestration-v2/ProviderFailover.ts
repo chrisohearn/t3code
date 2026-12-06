@@ -94,6 +94,7 @@ export const resolveProviderFailoverTarget = Effect.fn("ProviderFailover.resolve
     readonly message: OrchestrationV2ConversationMessage | undefined;
     readonly firstAttempt: boolean;
   }) {
+    if (input.run.pinInitialModelSelection === true) return undefined;
     const settings = yield* ServerSettings.ServerSettingsService.pipe(
       Effect.flatMap((service) => service.getSettings),
       Effect.option,
@@ -129,7 +130,11 @@ export const resolveProviderCooldownTarget = Effect.fn("ProviderFailover.resolve
     readonly modelSelection: ModelSelection;
     readonly run: Pick<
       OrchestrationV2Run,
-      "failover" | "failoverOfRunId" | "restartContinuationOfRunId" | "bypassProviderCooldown"
+      | "failover"
+      | "failoverOfRunId"
+      | "restartContinuationOfRunId"
+      | "bypassProviderCooldown"
+      | "pinInitialModelSelection"
     >;
     readonly message: Pick<
       OrchestrationV2ConversationMessage,
@@ -139,6 +144,7 @@ export const resolveProviderCooldownTarget = Effect.fn("ProviderFailover.resolve
     readonly settings: ServerSettings.ServerSettingsService["Service"];
   }) {
     if (
+      input.run.pinInitialModelSelection === true ||
       input.run.bypassProviderCooldown === true ||
       input.run.failover !== undefined ||
       input.run.failoverOfRunId !== undefined ||
