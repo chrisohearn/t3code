@@ -179,8 +179,12 @@ try {
       process.exitCode = 1;
     }
     if (values.snapshot && !process.exitCode) {
-      using database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-      await NodeSqlite.backup(database, values.snapshot);
+      const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      try {
+        await NodeSqlite.backup(database, values.snapshot);
+      } finally {
+        database.close();
+      }
       console.log("Saved a consistent copy of the stopped app's synthetic database.");
     }
   } finally {
