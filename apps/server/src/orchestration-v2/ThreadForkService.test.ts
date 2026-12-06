@@ -1,3 +1,4 @@
+import type { ThreadPullRequestLink } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,

@@ -2,10 +2,6 @@ import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { resolveNewThreadModelSelectionOverride } from "./chatThreadActions";
 
-const PROJECT_DEFAULT_SELECTION: ModelSelection = {
-  instanceId: ProviderInstanceId.make("codex"),
-  model: "project-default",
-};
 const CARRIED_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
   model: "carried-model",

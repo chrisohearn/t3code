@@ -259,7 +259,8 @@ const clientLaunchHarness = (input: {
               sessionId: "session-1",
               label: "Claude Code",
               access: input.runtimeModeCeiling,
-              sourceControlWrite: input.sourceControlWrite ?? input.runtimeModeCeiling === "full-access",
+              sourceControlWrite:
+                input.sourceControlWrite ?? input.runtimeModeCeiling === "full-access",
               ...(input.linked ? { linked: true } : {}),
               hostedAppUrl: input.hostedAppUrl,
             }

@@ -105,6 +105,9 @@ const declaredFailure = (result: McpSchema.CallToolResult) => {
 };
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 
+const decodeThreadSearchResult = Schema.decodeEffect(
+  ThreadToolkit.tools.t3_thread_search.successSchema,
+);
 const decodeMcpAttachmentInput = Schema.decodeUnknownEffect(McpAttachmentInput);
 const encodeApprovalAnswer = Schema.encodeSync(
   Schema.fromJsonString(OrchestrationV2McpApprovalAnswer),
@@ -1513,9 +1516,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
     expect(fromClient.structuredContent).toMatchObject({ currentThreadId: null });
 
     // A linked environment on an older version answers without the field.
-    const fromOlderPeer = yield* Schema.decodeEffect(
-      ThreadToolkit.tools.t3_thread_search.successSchema,
-    )({
+    const fromOlderPeer = yield* decodeThreadSearchResult({
       matches: [],
     });
     expect(fromOlderPeer).toEqual({ matches: [] });
@@ -2767,6 +2768,7 @@ it.effect(
           Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
           Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
           Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(HandoffTestkit.layerUnused),
           Layer.provide(Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({})),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({

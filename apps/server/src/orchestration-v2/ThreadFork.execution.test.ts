@@ -1,4 +1,7 @@
-import { DEFAULT_HANDOFF_TOKEN_CAP, handoffByteCap } from "@t3tools/provider-core/server/handoffBudget";
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffByteCap,
+} from "@t3tools/provider-core/server/handoffBudget";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,

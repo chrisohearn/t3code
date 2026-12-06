@@ -1,3 +1,4 @@
+import type { OrchestrationV2StoredEvent } from "@t3tools/contracts";
 import {
   CheckpointId,
   CheckpointRef,

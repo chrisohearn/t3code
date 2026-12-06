@@ -567,6 +567,8 @@ const boxToolkitLayer = (thread: BoxThread) => {
       ),
   } satisfies Partial<Threads>;
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    getThreadEventSequence: (threadId) =>
+      there(mocked.getThreadEventSequence(), (real) => real.getThreadEventSequence(threadId)),
     getThreadShell: (threadId) =>
       there(mocked.getThreadShell(threadId), (real) => real.getThreadShell(threadId)),
     getProjectThreadRecords: ((...args: Parameters<Threads["getProjectThreadRecords"]>) =>
@@ -708,8 +710,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-    Layer.provide(ServerSettings.layerTest()),
-    Layer.provide(NodeServices.layer),
+    Layer.provide(Layer.merge(ServerSettings.layerTest(), NodeServices.layer)),
   );
 };
 

@@ -1,4 +1,3 @@
-import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as Clock from "effect/Clock";
 import { expect, it } from "@effect/vitest";
@@ -310,6 +309,7 @@ it.effect.each([
       }),
       Layer.mock(Settings.ServerSettingsService)({}),
       Layer.mock(HostResources.HostResources)({ read: Effect.succeed(sample) }),
+      Layer.mock(McpSignIn.McpSignIn)({}),
     );
     yield* Effect.gen(function* () {
       const toolkit = yield* EnvironmentToolkit;

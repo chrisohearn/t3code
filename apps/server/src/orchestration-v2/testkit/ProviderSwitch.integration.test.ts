@@ -1,3 +1,6 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ProjectionReplay from "./ProjectionReplay.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { assert, describe, it } from "@effect/vitest";
@@ -42,7 +45,6 @@ import * as Schema from "effect/Schema";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ProviderCooldown from "../../provider/ProviderCooldown.ts";
-import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,
@@ -5874,7 +5876,7 @@ describe("orchestration v2 provider switching", () => {
           layerImporterProvided,
           layerMaintenanceProvided,
           layerOrchestratorProvided,
-        );
+        ).pipe(Layer.provide(NodeCrypto.layer));
 
         const projection = yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
