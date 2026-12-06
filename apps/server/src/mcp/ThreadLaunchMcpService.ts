@@ -282,7 +282,7 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
               text: input.message ?? "",
               attachments: input.attachments,
             });
-      if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message))
+      if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message?.trim()))
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: schemaProblem ?? "outputSchema needs a message that asks for the result.",
@@ -524,7 +524,7 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
         // A new thread inherits the caller's current tool selections.
         ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
         workspaceStrategy: strategy ?? { type: "root" },
-        ...(input.message === undefined && attachments.length === 0
+        ...(!input.message?.trim() && attachments.length === 0
           ? {}
           : {
               initialMessage: {
