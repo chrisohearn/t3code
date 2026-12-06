@@ -219,6 +219,9 @@ pass 'healthy latest is a successful no-op'
 latest_release() { echo 2; }; is_bad() { return 1; }; is_healthy() { return 0; }
 release_binary_sha() { echo 1234; }
 mkdir -p "$(dirname "$DB")"; : >"$DB"
+# Service-transition fixtures simulate a host that passed the filesystem preflight.
+real_snapshot_preflight_reflink=$(declare -f snapshot_preflight_reflink)
+snapshot_preflight_reflink() { return 0; }
 svc() { echo "$*" >> "$root/svc"; return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'failed stop accepted'
 [[ "$(head -1 "$root/svc")" == 'stop --no-block t3code.service' ]] || fail 'unexpected service calls'
@@ -494,6 +497,7 @@ pass 'shadow-only rollback failure restarts the database-compatible build withou
 exec 9>&-
 (
   source "$root/functions"
+  snapshot_preflight_reflink() { return 0; }
   sim_active_version=1
   manager_ready() { return 0; }
   latest_release() { echo 2; }
@@ -578,6 +582,7 @@ exit 42
 EOF
   chmod +x "$root/failing-copy-bin/cp"
   PATH="$root/failing-copy-bin:$PATH"
+  eval "$real_snapshot_preflight_reflink"
   if snapshot_preflight_reflink >/dev/null 2>&1; then exit 1; fi
   [[ -z "$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -name '.reflink-preflight.*' -print -quit)" ]] || exit 1
   if snapshot_db diagnostic-copy >/dev/null 2>"$root/snapshot-copy-failure.log"; then exit 1; fi
@@ -594,7 +599,7 @@ exit "${CMP_EXIT:-1}"
 EOF
   cat >"$root/failing-copy-bin/cp" <<'EOF'
 #!/bin/bash
-exec /usr/bin/cp "$@"
+exec /usr/bin/cp "${@/--reflink=always/--reflink=auto}"
 EOF
   snapshot_db diagnostic-copy-retry retain-all "$diagnostic_dir" skip-compare >/dev/null || exit 1
   failure_archive=$(find "$GUARD_STATE/snapshot-receipts" -mindepth 1 -maxdepth 1 -type f -name 'copy-failure-*.json' -print -quit)
@@ -663,6 +668,7 @@ source <(sed -n '/^restore_db() {/,/^}/p' "$root/functions")
 service_version() { echo 1; }; active_version() { echo 1; }; rm -f "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 
 # prove never records a build the update marked bad, and skips while an update holds the lock.
+eval "$real_snapshot_preflight_reflink"
 # Earlier tests ran cmd_update in this shell, which still holds the service lock on fd 9.
 exec 9>&-
 (
