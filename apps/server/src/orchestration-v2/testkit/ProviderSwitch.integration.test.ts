@@ -6009,6 +6009,8 @@ describe("orchestration v2 provider switching", () => {
     "delegate-pinned",
     "delegate-pinned-deferred",
     "delegate-unpinned",
+    "delegate-pinned-terminal-limit",
+    "delegate-unpinned-terminal-limit",
   ] as const)("keeps queued %s routing safe while its requested account is cooling", (kind) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6017,6 +6019,14 @@ describe("orchestration v2 provider switching", () => {
         const started = yield* Deferred.make<void>();
         const immediate = kind.startsWith("immediate");
         const delegated = kind.startsWith("delegate");
+        const terminalLimit = kind.endsWith("terminal-limit");
+        const pinnedDelegate = kind.startsWith("delegate-pinned");
+        const resetAt = "2099-01-01T00:00:00.000Z";
+        const limitFailure = {
+          ...makeProviderFailure({ class: "usage_limit", message: "Account limit" }),
+          limitScope: "account" as const,
+          resetAt,
+        };
         const startsOnClaude = kind.startsWith("scheduled") || kind === "immediate-different";
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
@@ -6036,6 +6046,14 @@ describe("orchestration v2 provider switching", () => {
             responseByRunOrdinal: {},
             capturedTurns,
             ...(kind.startsWith("scheduled") ? { holdFirstTurn: started } : {}),
+            ...(terminalLimit
+              ? {
+                  responseByRunOrdinal: { 1: "" },
+                  failedRunOrdinals: new Set([1]),
+                  failure: limitFailure,
+                  failedTerminalEvidence: { noWorkObserved: true, accountFailure: "usage_limit" },
+                }
+              : {}),
           }),
         ]);
         yield* Effect.gen(function* () {
@@ -6087,14 +6105,12 @@ describe("orchestration v2 provider switching", () => {
               creationSource: "web",
             });
             const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-            yield* cooldown.observe(CLAUDE_MODEL_SELECTION.instanceId, {
-              status: "failed",
-              failure: {
-                ...makeProviderFailure({ class: "usage_limit", message: "Account limit" }),
-                limitScope: "account",
-                resetAt: "2099-01-01T00:00:00.000Z",
-              },
-            });
+            if (!terminalLimit) {
+              yield* cooldown.observe(CLAUDE_MODEL_SELECTION.instanceId, {
+                status: "failed",
+                failure: limitFailure,
+              });
+            }
             const selection = {
               ...CLAUDE_MODEL_SELECTION,
               options: [{ id: "reasoningEffort", value: "high" }],
@@ -6107,7 +6123,7 @@ describe("orchestration v2 provider switching", () => {
               parentNodeId: parentRun.rootNodeId!,
               task: "Review the diff",
               modelSelection: selection,
-              ...(kind === "delegate-unpinned" ? {} : { pinInitialModelSelection: true as const }),
+              ...(pinnedDelegate ? { pinInitialModelSelection: true as const } : {}),
               ...(kind === "delegate-pinned-deferred"
                 ? { workspaceStrategy: { type: "root" as const } }
                 : {}),
@@ -6125,14 +6141,10 @@ describe("orchestration v2 provider switching", () => {
               parent.subagents[0]!.childThreadId!,
             );
             assert.lengthOf(child.runs, 1);
-            assert.deepEqual(
-              child.runs[0]?.modelSelection,
-              kind === "delegate-unpinned" ? CODEX_MODEL_SELECTION : selection,
-            );
-            assert.equal(
-              child.runs[0]?.pinInitialModelSelection === true,
-              kind !== "delegate-unpinned",
-            );
+            const originalRun = child.runs[0]!;
+            const expected = pinnedDelegate || terminalLimit ? selection : CODEX_MODEL_SELECTION;
+            assert.deepEqual(originalRun.modelSelection, expected);
+            assert.equal(originalRun.pinInitialModelSelection === true, pinnedDelegate);
             if (kind === "delegate-pinned-deferred") {
               assert.equal(child.runs[0]?.status, "preparing");
               yield* orchestrator.dispatch({
@@ -6143,14 +6155,57 @@ describe("orchestration v2 provider switching", () => {
               });
             }
             yield* worker.drain();
-            yield* waitForIdle(child.thread.id);
-            const delivered = (yield* Ref.get(capturedTurns)).find(
+            if (terminalLimit && !pinnedDelegate) {
+              yield* orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.failoverOfRunId === originalRun.id &&
+                    event.payload.status === "completed",
+                ),
+                Stream.runHead,
+              );
+            }
+            const after = yield* waitForIdle(child.thread.id);
+            const delivered = (yield* Ref.get(capturedTurns)).filter(
               (turn) => turn.threadId === child.thread.id,
             );
             assert.deepEqual(
-              delivered?.modelSelection,
-              kind === "delegate-unpinned" ? CODEX_MODEL_SELECTION : selection,
+              delivered.map((turn) => turn.modelSelection),
+              terminalLimit && !pinnedDelegate ? [selection, CODEX_MODEL_SELECTION] : [expected],
             );
+            if (terminalLimit) {
+              assert.equal(after.runs[0]?.status, "failed");
+              if (pinnedDelegate) {
+                assert.lengthOf(after.runs, 1);
+                assert.isUndefined(after.runs[0]?.failover);
+                assert.isTrue(
+                  after.turnItems.some(
+                    (item) =>
+                      item.runId === originalRun.id &&
+                      item.type === "error" &&
+                      item.failure?.class === "usage_limit" &&
+                      item.failure.resetAt === resetAt,
+                  ),
+                );
+                yield* orchestrator.dispatch({
+                  type: "thread.metadata.update",
+                  commandId: CommandId.make("command:cooling-delegate:arm-recovery"),
+                  threadId: child.thread.id,
+                  limitRecovery: { runId: originalRun.id, resetAt, autoResume: true, snooze: true },
+                });
+                const armed = yield* orchestrator.getThreadProjection(child.thread.id);
+                assert.strictEqual(armed.thread.limitRecovery?.runId, originalRun.id);
+                assert.strictEqual(armed.thread.limitRecovery?.resetAt, resetAt);
+                assert.isTrue(armed.thread.limitRecovery?.autoResume);
+                assert.deepEqual(armed.thread.snoozedUntil, DateTime.makeUnsafe(resetAt));
+                assert.lengthOf(armed.runs, 1);
+              } else {
+                assert.lengthOf(after.runs, 2);
+                assert.equal(after.runs[1]?.failoverOfRunId, originalRun.id);
+                assert.equal(after.runs[1]?.status, "completed");
+              }
+            }
             return;
           }
           if (immediate) {
