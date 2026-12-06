@@ -41,15 +41,12 @@ export interface QueuedThreadRun {
 /** One line for the frozen indicator, shared by web and mobile. */
 export function describeThreadFreeze(
   freeze: ThreadFreeze,
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
-  return resolve(
-    msg("Frozen by {label}{session}: {reason}", {
-      label: freeze.by.label,
-      session: freeze.by.sessionId === undefined ? "" : ` (${freeze.by.sessionId})`,
-      reason: freeze.reason,
-    }),
-  );
+  const label = freeze.by.label;
+  const session = freeze.by.sessionId === undefined ? "" : ` (${freeze.by.sessionId})`;
+  const reason = freeze.reason;
+  return resolve(msg`Frozen by ${label}${session}: ${reason}`);
 }
 
 export interface ThreadQueueWorkflowState {
