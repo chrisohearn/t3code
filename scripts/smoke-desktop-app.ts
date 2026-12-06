@@ -29,14 +29,24 @@ const { values } = NodeUtil.parseArgs({
     "artifacts-dir": { type: "string" },
     fixture: { type: "string" },
     snapshot: { type: "string" },
+    "require-clean-shutdown": { type: "boolean" },
   },
 });
 const executable = values.executable;
 if (!executable)
   throw new Error(
-    "Usage: smoke-desktop-app.ts --executable <app> [--app <dir>] [--artifacts-dir <dir>] [--fixture <db>] [--snapshot <db>]",
+    "Usage: smoke-desktop-app.ts --executable <app> [--app <dir>] [--artifacts-dir <dir>] [--fixture <standalone-db>] [--snapshot <db>] [--require-clean-shutdown]",
   );
 const artifactsDir = NodePath.resolve(values["artifacts-dir"] ?? "desktop-launch-check");
+
+if (values.fixture) {
+  const wal = NodeFS.statSync(`${values.fixture}-wal`, { throwIfNoEntry: false });
+  if (wal && wal.size > 0) {
+    throw new Error(
+      "--fixture requires a standalone SQLite snapshot. Use SQLite backup to include WAL data.",
+    );
+  }
+}
 
 const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-desktop-launch-"));
 const t3Home = NodePath.join(home, "t3");
@@ -44,7 +54,7 @@ NodeFS.mkdirSync(NodePath.join(t3Home, "userdata"), { recursive: true });
 const databasePath = NodePath.join(t3Home, "userdata/statev2.sqlite");
 NodeFS.copyFileSync(values.fixture ?? FIXTURE_DB, databasePath);
 const windows = Effect.runSync(HostProcess.Platform) === "win32";
-const gracefulShutdown = windows || values.snapshot !== undefined;
+const gracefulShutdown = values["require-clean-shutdown"] === true || values.snapshot !== undefined;
 
 // Packaged builds turn off Electron's Node inspector fuse, so Playwright's `_electron.launch`
 // (which attaches through `--inspect`) never connects. Chromium's DevTools port still works.
@@ -77,6 +87,8 @@ let step = "launching the app";
 let child: NodeChildProcess.ChildProcess | undefined;
 let browser: Browser | undefined;
 try {
+  // The packaged Windows app can otherwise register the temporary CLI in the account's PATH.
+  if (windows) NodeFS.writeFileSync(NodePath.join(t3Home, "userdata/cli-command-first-launch"), "");
   child = NodeChildProcess.spawn(
     executable,
     [
@@ -116,13 +128,21 @@ try {
   const page =
     context.pages()[0] ?? (await context.waitForEvent("page", { timeout: STEP_TIMEOUT_MS }));
   try {
-    step = `finding "${PROJECT_TITLE}" in the sidebar`;
+    step = `selecting "${PROJECT_TITLE}" in the project picker`;
     await page
-      .getByText(PROJECT_TITLE, { exact: true })
-      .first()
+      .getByRole("button", { name: /^Projects(?::|$)/ })
+      .click({ timeout: STEP_TIMEOUT_MS });
+    await page
+      .getByRole("option")
+      .filter({ has: page.getByText(PROJECT_TITLE, { exact: true }) })
+      .click({ timeout: STEP_TIMEOUT_MS });
+    await page
+      .getByRole("button", { name: `Projects: ${PROJECT_TITLE}`, exact: true })
       .waitFor({ timeout: STEP_TIMEOUT_MS });
-    step = `finding "${THREAD_TITLE}" in the sidebar`;
-    const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
+    step = `finding "${THREAD_TITLE}" in project "${PROJECT_TITLE}" in the sidebar`;
+    const thread = page
+      .locator("li[data-thread-item]")
+      .filter({ has: page.getByText(THREAD_TITLE, { exact: true }) });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
     await thread.click();
