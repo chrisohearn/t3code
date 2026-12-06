@@ -38,8 +38,10 @@ import {
 import { createModelSelection } from "@t3tools/shared/model";
 
 const CODEX_INSTANCE = ProviderInstanceId.make("codex");
+const CURSOR_INSTANCE = ProviderInstanceId.make("cursor");
 const CLAUDE_AGENT_INSTANCE = ProviderInstanceId.make("claudeAgent");
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
+const CURSOR_DRIVER = ProviderDriverKind.make("cursor");
 const CLAUDE_AGENT_DRIVER = ProviderDriverKind.make("claudeAgent");
 
 function toSelections(

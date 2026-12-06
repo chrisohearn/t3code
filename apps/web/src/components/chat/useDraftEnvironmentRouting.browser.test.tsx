@@ -1,3 +1,5 @@
+import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
+import { readProjects } from "../../state/entities";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
