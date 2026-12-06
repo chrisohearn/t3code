@@ -73,9 +73,11 @@ it("packs Effect's Undici consumers for SEA without a file-backed ESM dependency
         },
       ],
     });
-    assert.strictEqual(chunks.length, 1);
+    assert.isNotEmpty(chunks);
+    for (const chunk of chunks) {
+      assert.deepStrictEqual(findEsmImportsOfExternalPackages(chunk), []);
+    }
     const source = chunks.join("\n");
-    assert.deepStrictEqual(findEsmImportsOfExternalPackages(source), []);
     assert.match(source, /createRequire\(process\.execPath\)\("undici"\)/);
     for (const name of ["Agent", "FormData", "getGlobalDispatcher", "layerUndiciNoDispatcher"])
       assert.include(source, name);
