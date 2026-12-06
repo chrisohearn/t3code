@@ -39,26 +39,38 @@ jobs:
       - name: Verify official v0.1.13 x64 package and signature
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'T3-Code-0.1.13-x64.zip'
+          $installer = Join-Path $env:RUNNER_TEMP 'T3-Code-0.1.13-x64.exe'
+          $stage = Join-Path $env:RUNNER_TEMP 'stock-nsis'
           $package = Join-Path $env:RUNNER_TEMP 'stock-desktop'
-          $url = 'https://github.com/pingdotgg/t3code/releases/download/v0.1.13/T3-Code-0.1.13-x64.zip'
-          $expected = 'b535e02351687eb17697003cfc4e55b66f6ee03114f11df86834724e25145e20'
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($actual -ne $expected) { throw "Release ZIP SHA-256 mismatch: $actual" }
-          Expand-Archive -LiteralPath $archive -DestinationPath $package
-          $apps = @(Get-ChildItem -LiteralPath $package -Filter 'T3 Code.exe' -File -Recurse)
-          if ($apps.Count -ne 1) { throw "Expected one packaged T3 Code.exe, found $($apps.Count)" }
-          $app = $apps[0]
-          $signature = Get-AuthenticodeSignature -LiteralPath $app.FullName
-          if ($signature.Status -ne 'Valid') {
-            throw "Packaged executable signature is $($signature.Status): $($signature.StatusMessage)"
+          $url = 'https://github.com/pingdotgg/t3code/releases/download/v0.1.13/T3-Code-0.1.13-x64.exe'
+          $expected = '244f6992aade889b9fae763d8bc41d194992d8f89f70d9a3fdbbfab15ba68594'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Release installer SHA-256 mismatch: $actual" }
+
+          function Assert-ValidSignature($file) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid') {
+              throw "Signature is $($signature.Status) for $($signature.Path): $($signature.StatusMessage)"
+            }
+            Write-Output "Valid Authenticode: $($signature.Path), signer: $($signature.SignerCertificate.Subject)"
           }
+
+          Assert-ValidSignature $installer
+          Write-Output "Official release installer SHA-256: $actual"
+
+          # Extract the signed package without running the installer.
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          $payload = '$PLUGINSDIR/app-64.7z'
+          & $sevenZip x -y "-o$stage" $installer $payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $sevenZip x -y "-o$package" (Join-Path $stage $payload)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Get-Item -LiteralPath (Join-Path $package 'T3 Code (Beta).exe')
+          Assert-ValidSignature $app.FullName
           if ($app.VersionInfo.ProductVersion -notmatch '^0\.1\.13(\.0)?$') {
             throw "Unexpected packaged product version: $($app.VersionInfo.ProductVersion)"
           }
-          Write-Output "Official release ZIP SHA-256: $actual"
-          Write-Output "Executable signature: $($signature.Status), signer: $($signature.SignerCertificate.Subject)"
           "STOCK_EXECUTABLE=$($app.FullName)" >> $env:GITHUB_ENV
 
       - name: Open synthetic history and reopen a same-schema copy
