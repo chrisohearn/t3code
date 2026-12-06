@@ -21,6 +21,7 @@ import {
   IssueTrackerKind,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -817,7 +818,8 @@ describe("sidebar thread card layout", () => {
         ...(state === "working" && {
           runtime: {
             status: "running" as const,
-            activeRunId: null,
+            activeRunId: RunId.make("run-working"),
+            activityStartedAt: "2026-01-01T00:00:00.000Z",
             providerInstanceId: ProviderInstanceId.make("codex"),
             providerName: "Codex",
             lastError: null,
