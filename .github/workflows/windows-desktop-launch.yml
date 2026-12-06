@@ -1,0 +1,76 @@
+name: Windows desktop launch qualification
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-desktop-launch.yml
+      - scripts/smoke-desktop-app.ts
+      - scripts/fixtures/desktop-launch/statev2.sqlite
+
+permissions:
+  contents: read
+
+jobs:
+  stock:
+    name: Verify signed Windows stock startup and copy recovery
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup launch harness dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter @t3tools/scripts... --frozen-lockfile
+
+      - name: Verify official v0.1.13 x64 package and signature
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'T3-Code-0.1.13-x64.zip'
+          $package = Join-Path $env:RUNNER_TEMP 'stock-desktop'
+          $url = 'https://github.com/pingdotgg/t3code/releases/download/v0.1.13/T3-Code-0.1.13-x64.zip'
+          $expected = 'b535e02351687eb17697003cfc4e55b66f6ee03114f11df86834724e25145e20'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Release ZIP SHA-256 mismatch: $actual" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $package
+          $apps = @(Get-ChildItem -LiteralPath $package -Filter 'T3 Code.exe' -File -Recurse)
+          if ($apps.Count -ne 1) { throw "Expected one packaged T3 Code.exe, found $($apps.Count)" }
+          $app = $apps[0]
+          $signature = Get-AuthenticodeSignature -LiteralPath $app.FullName
+          if ($signature.Status -ne 'Valid') {
+            throw "Packaged executable signature is $($signature.Status): $($signature.StatusMessage)"
+          }
+          if ($app.VersionInfo.ProductVersion -notmatch '^0\.1\.13(\.0)?$') {
+            throw "Unexpected packaged product version: $($app.VersionInfo.ProductVersion)"
+          }
+          Write-Output "Official release ZIP SHA-256: $actual"
+          Write-Output "Executable signature: $($signature.Status), signer: $($signature.SignerCertificate.Subject)"
+          "STOCK_EXECUTABLE=$($app.FullName)" >> $env:GITHUB_ENV
+
+      - name: Open synthetic history and reopen a same-schema copy
+        shell: pwsh
+        run: |
+          $snapshot = Join-Path $env:RUNNER_TEMP 'stock-compatible.sqlite'
+          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --snapshot $snapshot --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/seed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:STOCK_SNAPSHOT = $snapshot
+          node --input-type=module -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.env.STOCK_SNAPSHOT, { readOnly: true }); const { version } = db.prepare('SELECT MAX(migration_id) AS version FROM effect_sql_migrations').get(); db.close(); if (version !== 119) throw Error('Expected stock 0.1.13 schema 119, got ' + version); console.log('Compatible snapshot schema: ' + version);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --fixture $snapshot --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/restored"
+          exit $LASTEXITCODE
+
+      - name: Upload synthetic launch diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-desktop-launch-diagnostics
+          path: ${{ runner.temp }}/desktop-launch-check
+          if-no-files-found: ignore
