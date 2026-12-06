@@ -530,23 +530,27 @@ it.effect("keeps admission active through a runless workspace preparation", () =
     assert.lengthOf(tokens, 1);
     const tokenPath = NodePath.join(active, tokens[0]!);
     const tokenRemoved = Deferred.makeUnsafe<void>();
-    const unlink = NodeFS.promises.unlink.bind(NodeFS.promises);
-    const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink").mockImplementation(async (filePath) => {
-      await unlink(filePath);
-      if (filePath === tokenPath) Deferred.doneUnsafe(tokenRemoved, Effect.void);
-    });
-    try {
-      yield* Deferred.succeed(releaseWorktree, undefined);
-      yield* setups.stream(launched.threadId).pipe(
-        Stream.filter((snapshot) => snapshot?.phase === "done"),
-        Stream.runHead,
-      );
-      // Setup finishes inside the child, before its outer admission finalizer releases the token.
-      yield* Deferred.await(tokenRemoved);
-      assert.isEmpty(NodeFS.readdirSync(active));
-    } finally {
-      unlinkSpy.mockRestore();
-    }
+    const unlink = NodeFS.promises.unlink;
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() =>
+        vi.spyOn(NodeFS.promises, "unlink").mockImplementation(async (filePath) => {
+          await unlink.call(NodeFS.promises, filePath);
+          if (filePath === tokenPath) Deferred.doneUnsafe(tokenRemoved, Effect.void);
+        }),
+      ),
+      () =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(releaseWorktree, undefined);
+          yield* setups.stream(launched.threadId).pipe(
+            Stream.filter((snapshot) => snapshot?.phase === "done"),
+            Stream.runHead,
+          );
+          // Setup finishes inside the child, before its outer admission finalizer releases the token.
+          yield* Deferred.await(tokenRemoved);
+          assert.isEmpty(NodeFS.readdirSync(active));
+        }),
+      (unlinkSpy) => Effect.sync(() => unlinkSpy.mockRestore()),
+    );
   }).pipe(Effect.provide(harness.layer));
 });
 
