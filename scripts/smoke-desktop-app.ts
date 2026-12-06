@@ -128,20 +128,10 @@ try {
   const page =
     context.pages()[0] ?? (await context.waitForEvent("page", { timeout: STEP_TIMEOUT_MS }));
   try {
-    step = `selecting "${PROJECT_TITLE}" in the project picker`;
-    await page
-      .getByRole("button", { name: /^Projects(?::|$)/ })
-      .click({ timeout: STEP_TIMEOUT_MS });
-    await page
-      .getByRole("option")
-      .filter({ has: page.getByText(PROJECT_TITLE, { exact: true }) })
-      .click({ timeout: STEP_TIMEOUT_MS });
-    await page
-      .getByRole("button", { name: `Projects: ${PROJECT_TITLE}`, exact: true })
-      .waitFor({ timeout: STEP_TIMEOUT_MS });
     step = `finding "${THREAD_TITLE}" in project "${PROJECT_TITLE}" in the sidebar`;
     const thread = page
       .locator("li[data-thread-item]")
+      .filter({ has: page.getByText(PROJECT_TITLE, { exact: true }) })
       .filter({ has: page.getByText(THREAD_TITLE, { exact: true }) });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
