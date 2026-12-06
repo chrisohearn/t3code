@@ -326,7 +326,8 @@ stat_is_exiting_d '123 (node) D 1 1 1 0 -1 4194368 0 0' && fail 'plain D state c
 stat_is_exiting_d '123 (node) S 1 1 1 0 -1 4194372 0 0' && fail 'sleeping task counted'
 pass '/proc stat parsing finds D state with PF_EXITING, whatever the comm'
 
-printf '%s\nrun r1 A\nrun r9 B\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" > "$PRE_RESTART"
+long_thread=mcp:launch:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+printf '%s\nrun r1 A\nrun r9 %s\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" "$long_thread" > "$PRE_RESTART"
 sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r2','A','running','$(now '-1 minute')',null,'{\"restartContinuationOfRunId\":\"r1\"}');
   insert into orchestration_v2_projection_runs values ('r10','B','running','$(now '-1 minute')',null,'{}');
   insert into orchestration_v2_projection_runtime_requests values ('q2','cancelled','$(now '-1 minute')');
@@ -334,7 +335,7 @@ sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r2','A','ru
   insert into orchestration_v2_projection_runtime_requests values ('q4','resolved','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q5','cancelled','$(now '-1 minute')');"
 s=$(recovery_summary)
-[[ "$s" == '1/2 interrupted run(s) continued; not continued: B; 2 pending request(s) lost' ]] || fail "summary: $s"
+[[ "$s" == "1/2 interrupted run(s) continued; not continued: $long_thread; 2 pending request(s) lost" ]] || fail "summary: $s"
 [[ ! -e "$PRE_RESTART" ]] || fail 'pre-restart record kept after summary'
 pass 'recovery summary matches continuations to their runs and counts only requests pending at the stop'
 printf '%s\n' "$(now)" > "$PRE_RESTART"

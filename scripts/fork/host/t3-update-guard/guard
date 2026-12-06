@@ -858,7 +858,7 @@ recovery_summary() {
     if [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )); then
       continued=$((continued + 1))
     else
-      missing+=" ${t:0:72}"
+      missing+=" $t"
     fi
   done < <(tail -n +2 "$PRE_RESTART")
   rm -f "$PRE_RESTART"
