@@ -29,7 +29,7 @@ import {
 } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import { withWorkspaceModels } from "../../providerModels.ts";
 import { newCommandId, readCaller, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -179,7 +179,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           const scanCwd = yield* projects.workspaceScanDirectory(cwd);
           providers = yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd, scanCwd });
         }
-        const provider = OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
+        const provider = withWorkspaceModels(providers, cwd).find(
           (candidate) => candidate.instanceId === instanceId,
         );
         yield* refuseAgentModePick({
