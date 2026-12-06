@@ -8313,6 +8313,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    pinInitialModelSelection = false,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -9361,7 +9362,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         settings: serverSettings,
         projectId: projection.thread.projectId,
         modelSelection,
-        run: { bypassProviderCooldown },
+        run: {
+          bypassProviderCooldown,
+          ...(pinInitialModelSelection ? { pinInitialModelSelection: true } : {}),
+        },
         message: { ...incomingMessage, role: "user" },
       });
     }
@@ -9560,6 +9564,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeAttemptId: attemptId,
         status: "queued",
         ...(bypassProviderCooldown ? { bypassProviderCooldown: true } : {}),
+        ...(pinInitialModelSelection ? { pinInitialModelSelection: true } : {}),
         ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         ...(respectsSnooze ? { snoozeDeferred: true } : {}),
@@ -10032,6 +10037,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeAttemptId: attemptId,
         status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
         ...(bypassProviderCooldown ? { bypassProviderCooldown: true } : {}),
+        ...(pinInitialModelSelection ? { pinInitialModelSelection: true } : {}),
         queuePosition: null,
         requestedAt: now,
         startedAt: null,
@@ -11814,7 +11820,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(childMessageCommand, events, effects);
+      yield* dispatchMessage(
+        childMessageCommand,
+        events,
+        effects,
+        command.pinInitialModelSelection === true,
+      );
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
       const childRun = childProjection.runs[0];

@@ -5140,6 +5140,13 @@ describe("OrchestratorMcpService provider resolution", () => {
               testCase.expected,
               testCase.name,
             );
+            assert.equal(
+              (commands[0] as { pinInitialModelSelection?: true }).pinInitialModelSelection,
+              "providerInstanceId" in testCase.target && "model" in testCase.target
+                ? true
+                : undefined,
+              testCase.name,
+            );
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
         }
       }),
