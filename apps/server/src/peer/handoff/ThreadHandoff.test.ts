@@ -1,3 +1,5 @@
+import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
+import * as McpClientThreads from "../../persistence/McpClientThreads.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -198,6 +200,7 @@ const layerOrchestration = (
     { databaseLayer: layerDatabase },
   );
   return ThreadManagement.layer.pipe(
+    Layer.provideMerge(McpClientThreads.layer.pipe(Layer.provide(layerDatabase))),
     Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
     Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
     Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),
@@ -206,6 +209,7 @@ const layerOrchestration = (
 };
 
 const unusedServices = Layer.mergeAll(
+  Layer.mock(GitWorkflowService)({}),
   Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
   Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({ list: () => Effect.succeed([]) }),
   Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),

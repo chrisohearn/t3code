@@ -62,7 +62,10 @@ const setup = Effect.fn("setup")(function* (
   const at = (name: string) => path.join(directory, name);
   yield* fileSystem.makeDirectory(directory);
   yield* fileSystem.writeFileString(at("hold.ts"), hold);
-  const database = NodeSqliteClient.layer({ filename: path.join(home, "state.sqlite") });
+  const sql = yield* Layer.build(
+    NodeSqliteClient.layer({ filename: path.join(home, "state.sqlite") }),
+  );
+  const database = Layer.succeedContext(sql);
   yield* Effect.provide(
     Effect.andThen(WorkflowsMigration, WorkflowSkippedRunsMigration).pipe(
       Effect.andThen(WorkflowRunTagsMigration),
@@ -95,7 +98,7 @@ const setup = Effect.fn("setup")(function* (
   return { fileSystem, at, directory, made, runtime: Layer.effectContext(made) };
 });
 
-it.effect(
+it.live(
   "rejects invalid workflow edits before they reach disk and keeps definitions needed by an active run",
   () =>
     Effect.gen(function* () {
@@ -157,15 +160,11 @@ it.effect(
           (yield* definitions.read).files.map((file) => file.name),
           ["hold.ts"],
         );
-      }).pipe(
-        Effect.provide(runtime),
-        Effect.scoped,
-        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-      );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect(
+it.live(
   "keeps an active workflow definition after an incompatible edit while loading other valid files",
   () =>
     Effect.gen(function* () {
@@ -173,7 +172,11 @@ it.effect(
       const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
         ...fileSystem,
-        watch: () => Stream.fromQueue(changed),
+        watch: (_path, options) =>
+          Stream.suspend(() => {
+            options?.onReady?.();
+            return Stream.fromQueue(changed);
+          }),
       }));
       const writeOutside = (name: string, contents: string) =>
         fileSystem
@@ -236,15 +239,11 @@ it.effect(
         );
         yield* writeOutside("hold.ts", hold);
         yield* told(false);
-      }).pipe(
-        Effect.provide(runtime),
-        Effect.scoped,
-        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-      );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect(
+it.live(
   "runs saved workflows, preserves active runs across reloads, and keeps history after definitions are removed",
   () =>
     Effect.gen(function* () {
@@ -281,15 +280,11 @@ it.effect(
           (yield* workflows.list()).map((run) => run.runId),
           [held.runId, greeted.runId],
         );
-      }).pipe(
-        Effect.provide(runtime),
-        Effect.scoped,
-        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-      );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect(
+it.live(
   "keeps the last good workflow definition after a broken external edit and loads a corrected file",
   () =>
     Effect.gen(function* () {
@@ -297,7 +292,11 @@ it.effect(
       const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
         ...fileSystem,
-        watch: () => Stream.fromQueue(changed),
+        watch: (_path, options) =>
+          Stream.suspend(() => {
+            options?.onReady?.();
+            return Stream.fromQueue(changed);
+          }),
       }));
       const writeOutside = (name: string, contents: string) =>
         fileSystem
@@ -345,11 +344,7 @@ it.effect(
           (yield* workflows.waitFor(fixed.runId, (run) => run.status === "completed")).result,
           "hi",
         );
-      }).pipe(
-        Effect.provide(runtime),
-        Effect.scoped,
-        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-      );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -438,13 +433,17 @@ it.live("a file loads again with the current version of the helpers it imports",
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("a change held back by a run goes in once that run ends, with no further edit", () =>
+it.live("a change held back by a run goes in once that run ends, with no further edit", () =>
   Effect.gen(function* () {
     // The folder's changes are told by hand, so the test does not hang on a watcher starting.
     const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
     const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
       ...fileSystem,
-      watch: () => Stream.fromQueue(changed),
+      watch: (_path, options) =>
+        Stream.suspend(() => {
+          options?.onReady?.();
+          return Stream.fromQueue(changed);
+        }),
     }));
     yield* Effect.gen(function* () {
       const workflows = yield* Workflows.Workflows;
@@ -467,11 +466,7 @@ it.effect("a change held back by a run goes in once that run ends, with no furth
         (yield* definitions.read).files.map((file) => file.workflows),
         [["greet@1"]],
       );
-    }).pipe(
-      Effect.provide(runtime),
-      Effect.scoped,
-      Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-    );
+    }).pipe(Effect.provide(runtime), Effect.scoped);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -537,7 +532,7 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("cancellation stops linked launches and corrections acknowledged late", () =>
+it.live("cancellation stops linked launches and corrections acknowledged late", () =>
   Effect.gen(function* () {
     for (const late of ["work/0", "work/0/correct/0"]) {
       const started = yield* Deferred.make<void>();
@@ -599,16 +594,12 @@ it.effect("cancellation stops linked launches and corrections acknowledged late"
         assert.deepStrictEqual(stops, [
           { threadId: "thread", environment: "env-b", turnId: `${runId}/${late}` },
         ]);
-      }).pipe(
-        Effect.provide(runtime),
-        Effect.scoped,
-        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
-      );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
     }
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect(
+it.live(
   "workflows are off until turned on, and a run left waiting when they are turned off goes on once they are on again",
   () =>
     Effect.gen(function* () {
@@ -643,6 +634,6 @@ it.effect(
         yield* signal;
         const freed = yield* workflows.waitFor(held.runId, (run) => run.status === "completed");
         assert.equal(freed.result, "go on");
-      }).pipe(Effect.scoped, Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
+      }).pipe(Effect.scoped);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
