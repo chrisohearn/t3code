@@ -23,7 +23,7 @@ function LedgerList({ environmentId }: { readonly environmentId: EnvironmentId }
   return (
     <SettingsSection
       id="work-ledger"
-      title={gt("Work ledger")}
+      title={gt`Work ledger`}
       variant="plain"
       headerAction={
         <Button variant="outline" size="sm" onClick={query.refresh} disabled={query.isPending}>

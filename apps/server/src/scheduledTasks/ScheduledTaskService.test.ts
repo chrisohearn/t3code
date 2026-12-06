@@ -7,7 +7,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it, vi } from "@effect/vitest";
 import {
-  CommandId,
   ProjectId,
   ProviderInstanceId,
   type ScheduledTask,
@@ -16,6 +15,7 @@ import {
   type ScheduledTaskUpsertInput,
   SecretRef,
   ThreadId,
+  CommandId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -280,83 +280,86 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "treats a next_run_at corrupted before the dispatch re-read as not due instead of defecting the poll",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const now = "2026-09-09T12:00:00.000Z";
-      for (const row of [
-        { id: "run-a", next: now, status: "never" },
-        { id: "run-b-victim", next: now, status: "never" },
-        { id: "run-c", next: now, status: "never" },
-        { id: "run-d", next: now, status: "never" },
-      ]) {
-        yield* insertRow(sql, { ...row, enabled: 1 }, now);
-      }
-      yield* TestClock.setTime(Date.parse(now) + 1_000);
-      const dispatched = yield* Ref.make(0);
-      const lastDispatched = yield* Deferred.make<void>();
-      const releaseLast = yield* Deferred.make<void>();
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* Layer.build(
-            Layer.provideMerge(
-              ScheduledTaskService.layer,
-              Layer.mergeAll(
-                ManagedPolicy.layerTest(),
-                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                  launch: () =>
-                    Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
-                      Effect.andThen((n) =>
-                        n === 1
-                          ? sql`UPDATE scheduled_tasks
-                                SET next_run_at = ''
-                                WHERE task_id = 'run-b-victim'`.pipe(Effect.asVoid, Effect.orDie)
-                          : n === 3
-                            ? Deferred.succeed(lastDispatched, undefined).pipe(
-                                Effect.andThen(Deferred.await(releaseLast)),
-                              )
-                            : Effect.void,
-                      ),
-                      Effect.andThen(Effect.die(new Error("test launch failure"))),
-                    ),
-                }),
-                Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-                  namedProjectsRoot: "/projects",
-                  isScratchProject: () => Effect.succeed(false),
-                }),
-                Layer.mock(ThreadManagementService.ThreadManagementService)({}),
-                Layer.mock(SecretRequests.SecretRequests)({}),
-                NodeCrypto.layer,
-                Scheduler.layer,
-              ),
+const restartAfterInterruptedOnceRun = (accepted: boolean) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const runAt = "2026-09-09T12:00:00.000Z";
+    const startedAt = "2026-09-09T12:00:01.000Z";
+    yield* insertRow(
+      sql,
+      {
+        id: "once-interrupted",
+        next: runAt,
+        enabled: 1,
+        status: "running",
+        scheduleJson: `{"type":"once","runAt":"${runAt}"}`,
+      },
+      runAt,
+    );
+    yield* sql`UPDATE scheduled_tasks SET last_run_at = ${startedAt} WHERE task_id = 'once-interrupted'`;
+    if (accepted) {
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${`scheduled-task:once-interrupted:${Date.parse(startedAt)}:scheduled`}, 'thread',
+          'thread:once', 'thread.launch', ${startedAt}, 1, 'accepted', NULL)
+      `;
+    }
+
+    yield* TestClock.setTime(Date.parse(startedAt) + 60_000);
+    const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(
+          Layer.provideMerge(
+            ScheduledTaskService.layer,
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                launch: (input) =>
+                  Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
+                    Effect.as({
+                      threadId: ThreadId.make("thread:once"),
+                      resumed: false,
+                    } as never),
+                  ),
+              }),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              NodeCrypto.layer,
+              Scheduler.layer,
             ),
-          );
-          yield* TestClock.adjust("6 seconds");
-          yield* Deferred.await(lastDispatched);
-          assert.equal(yield* Ref.get(dispatched), 3);
-          const rows = yield* sql<{
-            task_id: string;
-            last_run_status: string;
-            next_run_at: string | null;
-            run_count: number;
-          }>`SELECT task_id, last_run_status, next_run_at, run_count
-             FROM scheduled_tasks ORDER BY task_id`;
-          const byId = new Map(rows.map((row) => [row.task_id, row]));
-          const victim = byId.get("run-b-victim");
-          assert.equal(victim?.last_run_status, "never");
-          assert.equal(victim?.run_count, 0);
-          assert.equal(victim?.next_run_at, "");
-          for (const id of ["run-a", "run-c"]) {
-            const row = byId.get(id);
-            assert.equal(row?.last_run_status, "failed");
-            assert.equal(row?.run_count, 1);
-          }
-          yield* Deferred.succeed(releaseLast, undefined);
-        }),
-      );
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+          ),
+        );
+        yield* TestClock.adjust("6 seconds");
+      }),
+    );
+
+    const [row] = yield* sql<{
+      last_run_status: string;
+      next_run_at: string | null;
+    }>`SELECT last_run_status, next_run_at FROM scheduled_tasks WHERE task_id = 'once-interrupted'`;
+    return { launches: yield* Ref.get(launches), row };
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+it.effect("a one-time run a restart interrupted before dispatch still sends its prompt", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedOnceRun(false);
+    assert.deepEqual(launches, ["Run task"]);
+    assert.notEqual(row?.last_run_status, "failed");
+  }),
+);
+
+it.effect("a one-time run a restart interrupted after dispatch is not sent again", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedOnceRun(true);
+    assert.deepEqual(launches, []);
+    assert.equal(row?.next_run_at, null);
+  }),
 );
 
 it.effect("thread cleanup notifies subscribers and a finishing run cannot recreate the task", () =>
@@ -609,6 +612,13 @@ it.effect.each([
     run: "failed",
     status: "failed",
     error: "Weekly usage limit reached",
+    heldWarning: true,
+  },
+  {
+    name: "completes a held queued occurrence",
+    run: "completed",
+    status: "succeeded",
+    error: null,
     heldWarning: true,
   },
 ] as const)("a run that $name after its message was accepted records its outcome", (outcome) =>

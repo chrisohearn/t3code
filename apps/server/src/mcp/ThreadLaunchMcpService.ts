@@ -127,11 +127,14 @@ function worktreeCheckHint(
     | ThreadLaunch.ThreadLaunchBranchExistsError
     | ThreadLaunch.ThreadLaunchBranchConflictError
     | ThreadLaunch.ThreadLaunchNotRepositoryError
+    | ThreadLaunch.ThreadLaunchRepositoryUnusableError
     | TaskFolderError,
   strategy: { readonly startFromOrigin?: boolean | undefined },
 ) {
   if (error._tag === "TaskFolderError")
     return "Pass `repositories` paths from the project's tracked Git folders.";
+  if (error._tag === "ThreadLaunchRepositoryUnusableError")
+    return `Fix the repository's Git configuration, or use workspaceStrategy: {type: "root"}.`;
   if (error._tag === "ThreadLaunchNotRepositoryError")
     return `Use workspaceStrategy: {type: "root"}, or pass the projectId of a Git repository.`;
   if (error._tag === "ThreadLaunchBranchExistsError")
@@ -282,7 +285,7 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
               text: input.message ?? "",
               attachments: input.attachments,
             });
-      if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message))
+      if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message?.trim()))
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: schemaProblem ?? "outputSchema needs a message that asks for the result.",
@@ -521,8 +524,10 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
         modelSelection,
         runtimeMode: startedRuntimeMode,
         interactionMode,
+        // A new thread inherits the caller's current tool selections.
+        ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
         workspaceStrategy: strategy ?? { type: "root" },
-        ...(input.message === undefined && attachments.length === 0
+        ...(!input.message?.trim() && attachments.length === 0
           ? {}
           : {
               initialMessage: {
