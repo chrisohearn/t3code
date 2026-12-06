@@ -68,6 +68,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import {
+  OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorThreadAboveModeLimitError,
 } from "../orchestration-v2/Orchestrator.ts";
@@ -2272,6 +2273,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             detail: "fatal: not a git repository (or any of the parent directories): .git",
           });
         const layerService = OrchestratorMcpService.layer.pipe(
+          Layer.provide(layerClientThreads),
           Layer.provide(
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               isNonGitProject: () => Effect.succeed(true),

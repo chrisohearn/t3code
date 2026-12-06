@@ -12887,7 +12887,10 @@ const scratchRoot = ServerConfig.ServerConfig.pipe(
   Effect.map((config) => `${config.baseDir}/scratch`),
 );
 const SCRATCH_PROJECT_ID = ProjectId.make("runtime-layer-promotion-scratch");
-const layerScratchPromotionTest = ScratchThreadPromotion.layer.pipe(
+const layerScratchPromotionTest = Layer.merge(
+  ScratchThreadPromotion.layer,
+  ThreadWorkspaceService.layer,
+).pipe(
   Layer.provide(
     Layer.unwrap(
       scratchRoot.pipe(

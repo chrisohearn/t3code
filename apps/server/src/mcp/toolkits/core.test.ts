@@ -1512,7 +1512,11 @@ it.effect("search names the calling thread, so an agent can tell its own match a
     expect(fromClient.structuredContent).toMatchObject({ currentThreadId: null });
 
     // A linked environment on an older version answers without the field.
-    const fromOlderPeer = yield* decodeThreadSearchResult({ matches: [] });
+    const fromOlderPeer = yield* Schema.decodeUnknownEffect(
+      ThreadToolkit.tools.t3_thread_search.successSchema,
+    )({
+      matches: [],
+    });
     expect(fromOlderPeer).toEqual({ matches: [] });
   }).pipe(
     Effect.provide(

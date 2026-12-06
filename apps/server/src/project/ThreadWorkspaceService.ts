@@ -129,7 +129,9 @@ const make = Effect.gen(function* () {
 
     for (const candidate of moveSet.values()) {
       const records = yield* threads
-        .getThreadRecords(candidate.id, ["runs", "runtimeRequests"], { turnItemTypes: [] })
+        .getThreadRecords(candidate.id, ["runs", "runtimeRequests", "subagents"], {
+          turnItemTypes: [],
+        })
         .pipe(Effect.mapError(fail(`Could not read "${candidate.title}".`)));
       if (threadHasUnfinishedWork(records)) {
         return yield* new ThreadWorkspaceError({
@@ -207,7 +209,7 @@ const make = Effect.gen(function* () {
         });
       }
       const blocker = yield* threads
-        .getThreadRecords(threadId, ["runs", "runtimeRequests"], {
+        .getThreadRecords(threadId, ["runs", "runtimeRequests", "subagents"], {
           turnItemTypes: [],
         })
         .pipe(
@@ -275,7 +277,7 @@ const make = Effect.gen(function* () {
           const candidateBlocker = yield* (
             candidate.archivedAt === null
               ? threads
-                  .getThreadRecords(candidate.id, ["runs", "runtimeRequests"], {
+                  .getThreadRecords(candidate.id, ["runs", "runtimeRequests", "subagents"], {
                     turnItemTypes: [],
                   })
                   .pipe(Effect.flatMap(threads.getWorkspaceMoveBlocker))
