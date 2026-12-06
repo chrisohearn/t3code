@@ -77,12 +77,12 @@ jobs:
         shell: pwsh
         run: |
           $snapshot = Join-Path $env:RUNNER_TEMP 'stock-compatible.sqlite'
-          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --snapshot $snapshot --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/seed"
+          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --snapshot $snapshot --require-clean-shutdown --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/seed"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:STOCK_SNAPSHOT = $snapshot
           node --input-type=module -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.env.STOCK_SNAPSHOT, { readOnly: true }); const { version } = db.prepare('SELECT MAX(migration_id) AS version FROM effect_sql_migrations').get(); db.close(); if (version !== 119) throw Error('Expected stock 0.1.13 schema 119, got ' + version); console.log('Compatible snapshot schema: ' + version);"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --fixture $snapshot --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/restored"
+          node scripts/smoke-desktop-app.ts --executable $env:STOCK_EXECUTABLE --fixture $snapshot --require-clean-shutdown --artifacts-dir "$env:RUNNER_TEMP/desktop-launch-check/restored"
           exit $LASTEXITCODE
 
       - name: Upload synthetic launch diagnostics
