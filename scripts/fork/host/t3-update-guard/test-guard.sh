@@ -332,7 +332,7 @@ pass '/proc stat parsing finds D state with PF_EXITING, whatever the comm'
 long_thread=mcp:launch:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 printf '%s\nrun r1 A\nrun r9 %s\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" "$long_thread" > "$PRE_RESTART"
 sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r2','A','running','$(now '-1 minute')',null,'{\"restartContinuationOfRunId\":\"r1\"}');
-  insert into orchestration_v2_projection_runs values ('r10','B','running','$(now '-1 minute')',null,'{}');
+  insert into orchestration_v2_projection_runs values ('r10','$long_thread','running','$(now '-1 minute')',null,'{}');
   insert into orchestration_v2_projection_runtime_requests values ('q2','cancelled','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q3','expired','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q4','resolved','$(now '-1 minute')');
