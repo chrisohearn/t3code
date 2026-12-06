@@ -6006,6 +6006,9 @@ describe("orchestration v2 provider switching", () => {
     "immediate-fast-omitted",
     "immediate-different",
     "immediate-replaces-pick",
+    "delegate-pinned",
+    "delegate-pinned-deferred",
+    "delegate-unpinned",
   ] as const)("keeps queued %s routing safe while its requested account is cooling", (kind) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6013,6 +6016,7 @@ describe("orchestration v2 provider switching", () => {
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const started = yield* Deferred.make<void>();
         const immediate = kind.startsWith("immediate");
+        const delegated = kind.startsWith("delegate");
         const startsOnClaude = kind.startsWith("scheduled") || kind === "immediate-different";
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
@@ -6022,7 +6026,7 @@ describe("orchestration v2 provider switching", () => {
             modelSelection: CODEX_MODEL_SELECTION,
             responseByRunOrdinal: {},
             capturedTurns,
-            ...(!immediate && !startsOnClaude ? { holdFirstTurn: started } : {}),
+            ...(!immediate && !startsOnClaude && !delegated ? { holdFirstTurn: started } : {}),
           }),
           makeTestAdapter({
             instanceId: CLAUDE_MODEL_SELECTION.instanceId,
@@ -6070,6 +6074,85 @@ describe("orchestration v2 provider switching", () => {
               },
             },
           );
+          if (delegated) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("command:cooling-delegate:parent"),
+              threadId,
+              messageId: MessageId.make("message:cooling-delegate:parent"),
+              text: "Delegate this task",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+            yield* cooldown.observe(CLAUDE_MODEL_SELECTION.instanceId, {
+              status: "failed",
+              failure: {
+                ...makeProviderFailure({ class: "usage_limit", message: "Account limit" }),
+                limitScope: "account",
+                resetAt: "2099-01-01T00:00:00.000Z",
+              },
+            });
+            const selection = {
+              ...CLAUDE_MODEL_SELECTION,
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const command = {
+              type: "delegated_task.request",
+              commandId: CommandId.make("command:cooling-delegate:child"),
+              parentThreadId: threadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: "Review the diff",
+              modelSelection: selection,
+              ...(kind === "delegate-unpinned" ? {} : { pinInitialModelSelection: true as const }),
+              ...(kind === "delegate-pinned-deferred"
+                ? { workspaceStrategy: { type: "root" as const } }
+                : {}),
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "settled_only",
+              createdBy: "agent",
+              creationSource: "mcp",
+            } as const;
+            yield* orchestrator.dispatch(command);
+            yield* orchestrator.dispatch(command);
+            const parent = yield* orchestrator.getThreadProjection(threadId);
+            assert.lengthOf(parent.subagents, 1);
+            const child = yield* orchestrator.getThreadProjection(
+              parent.subagents[0]!.childThreadId!,
+            );
+            assert.lengthOf(child.runs, 1);
+            assert.deepEqual(
+              child.runs[0]?.modelSelection,
+              kind === "delegate-unpinned" ? CODEX_MODEL_SELECTION : selection,
+            );
+            assert.equal(
+              child.runs[0]?.pinInitialModelSelection === true,
+              kind !== "delegate-unpinned",
+            );
+            if (kind === "delegate-pinned-deferred") {
+              assert.equal(child.runs[0]?.status, "preparing");
+              yield* orchestrator.dispatch({
+                type: "prepared-run.release",
+                commandId: CommandId.make("command:cooling-delegate:release"),
+                threadId: child.thread.id,
+                runId: child.runs[0]!.id,
+              });
+            }
+            yield* worker.drain();
+            yield* waitForIdle(child.thread.id);
+            const delivered = (yield* Ref.get(capturedTurns)).find(
+              (turn) => turn.threadId === child.thread.id,
+            );
+            assert.deepEqual(
+              delivered?.modelSelection,
+              kind === "delegate-unpinned" ? CODEX_MODEL_SELECTION : selection,
+            );
+            return;
+          }
           if (immediate) {
             if (kind === "immediate-replaces-pick") {
               yield* orchestrator.dispatch({
@@ -6348,7 +6431,7 @@ describe("orchestration v2 provider switching", () => {
               {
                 settings: {
                   fallbackModelSelection:
-                    kind === "scheduled-explicit-current"
+                    kind === "scheduled-explicit-current" || delegated
                       ? CODEX_MODEL_SELECTION
                       : CLAUDE_MODEL_SELECTION,
                 },
