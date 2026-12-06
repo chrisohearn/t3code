@@ -2,7 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { runMigrations } from "../Migrations.ts";
+import { migrationManifest, runMigrations } from "../Migrations.ts";
 
 const layer = it.layer(NodeSqliteClient.layer({ filename: ":memory:" }));
 
@@ -92,7 +92,8 @@ it.effect.each(["message", "thread"])(
       yield* runMigrations({ toMigrationInclusive: 99 });
       // Migration 100's index still stops on a damaged user message, a separate fix.
       yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'corrupt-user'`;
-      yield* runMigrations();
+      // This fixture exercises upstream search migrations with deliberately damaged JSON.
+      yield* runMigrations({ toMigrationInclusive: migrationManifest.at(-1)![0] });
       const indexed = () =>
         sql<{ readonly messageId: string }>`
           SELECT messages.message_id AS "messageId"
