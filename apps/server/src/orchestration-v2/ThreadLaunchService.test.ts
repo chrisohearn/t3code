@@ -526,14 +526,27 @@ it.effect("keeps admission active through a runless workspace preparation", () =
     yield* Deferred.await(worktreeStarted);
 
     const active = NodePath.join(config.baseDir, "runtime", "service-change-admission", "active");
-    assert.lengthOf(NodeFS.readdirSync(active), 1);
-
-    yield* Deferred.succeed(releaseWorktree, undefined);
-    yield* setups.stream(launched.threadId).pipe(
-      Stream.filter((snapshot) => snapshot?.phase === "done"),
-      Stream.runHead,
-    );
-    assert.isEmpty(NodeFS.readdirSync(active));
+    const tokens = NodeFS.readdirSync(active);
+    assert.lengthOf(tokens, 1);
+    const tokenPath = NodePath.join(active, tokens[0]!);
+    const tokenRemoved = Deferred.makeUnsafe<void>();
+    const unlink = NodeFS.promises.unlink.bind(NodeFS.promises);
+    const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink").mockImplementation(async (filePath) => {
+      await unlink(filePath);
+      if (filePath === tokenPath) Deferred.doneUnsafe(tokenRemoved, Effect.void);
+    });
+    try {
+      yield* Deferred.succeed(releaseWorktree, undefined);
+      yield* setups.stream(launched.threadId).pipe(
+        Stream.filter((snapshot) => snapshot?.phase === "done"),
+        Stream.runHead,
+      );
+      // Setup finishes inside the child, before its outer admission finalizer releases the token.
+      yield* Deferred.await(tokenRemoved);
+      assert.isEmpty(NodeFS.readdirSync(active));
+    } finally {
+      unlinkSpy.mockRestore();
+    }
   }).pipe(Effect.provide(harness.layer));
 });
 

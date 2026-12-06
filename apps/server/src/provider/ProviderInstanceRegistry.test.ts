@@ -196,9 +196,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }),
     ),
     Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
-    Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provideMerge(layerTestHttpClient),
-    Layer.provideMerge(ServerSettings.layerTest()),
+    // Readiness probes do not need a background npm lookup writing into the scoped test cache.
+    Layer.provideMerge(ServerSettings.layerTest({ enableProviderUpdateChecks: false })),
     Layer.provideMerge(
       Layer.succeed(
         ProviderEventLoggers.ProviderEventLoggers,
