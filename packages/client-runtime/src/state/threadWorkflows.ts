@@ -6,8 +6,9 @@ import {
   type ThreadFreeze,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { mFallback, msg } from "gt-i18n";
-import type { MFunctionType } from "gt-i18n/types";
+import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
@@ -31,6 +32,8 @@ export interface QueuedThreadRun {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly messageId: Message["id"];
   readonly context?: Message["context"];
+  /** After Stop the server still moves a queued command first, but rejects a steer. */
+  readonly stopBlocksPromotion: boolean;
   /** Carries the attribution a sent message shows: automation, agent sender, or guest. */
   readonly message?: Message;
 }
@@ -134,7 +137,8 @@ export function runStopRequested(
 ): boolean {
   if (projection == null || runId == null) return false;
   return projection.turnItems.some(
-    (item) => item.runId === runId && item.type === "run_interrupt_request",
+    (item) =>
+      item.runId === runId && item.type === "run_interrupt_request" && item.status !== "cancelled",
   );
 }
 
@@ -199,7 +203,7 @@ export function getUserQueuedThreadRuns(
 
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): ThreadQueueWorkflowState {
   const activeRun = resolveActiveThreadRun(projection);
   const session = resolveThreadProviderSession(projection);
@@ -216,6 +220,7 @@ export function deriveThreadQueueWorkflowState(
     projection.providerTurns.some(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
+  const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
@@ -229,6 +234,7 @@ export function deriveThreadQueueWorkflowState(
       text: message?.context?.guest?.text ?? message?.text ?? resolve(msg("Queued message")),
       attachments: message?.attachments ?? [],
       messageId: run.userMessageId,
+      stopBlocksPromotion: stopRequested && !(message !== undefined && isSlashCommand(message)),
       ...(message?.context ? { context: message.context } : {}),
       ...(message ? { message } : {}),
     };

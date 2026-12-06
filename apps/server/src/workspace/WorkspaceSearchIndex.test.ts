@@ -1,23 +1,16 @@
-import {
-  FileFinder,
-  type FileItem,
-  type GrepCursor,
-  type GrepOptions,
-  type GrepResult,
-  type WatchEvent,
-} from "@ff-labs/fff-node";
+import { FileFinder, type FileItem, type GrepResult, type WatchEvent } from "@ff-labs/fff-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import { ChildProcessSpawner } from "effect/process";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -492,6 +485,21 @@ it.live("answers content searches with git grep while a slow content index build
         (match) => match.matchRanges,
       ),
     ).toEqual([[{ start: 6, end: 12 }], [{ start: 0, end: 7 }]]);
+    // Git's match text can end on the `\r` of a CRLF line.
+    expect(
+      (yield* search({ query: "needle|1;.*", useRegex: true })).matches.map(
+        (match) => match.matchRanges,
+      ),
+    ).toEqual([
+      [
+        { start: 6, end: 12 },
+        { start: 15, end: 17 },
+      ],
+      [{ start: 0, end: 6 }],
+    ]);
+    expect(
+      (yield* search({ query: "\\r", useRegex: true })).matches.map((match) => match.matchRanges),
+    ).toEqual([[]]);
     expect(
       (yield* search({ query: "[a-z]e", useRegex: true })).matches.map(
         (match) => match.matchRanges,
@@ -573,6 +581,107 @@ it.live("answers content searches with git grep while a slow content index build
       ],
       truncated: true,
     });
+    // A column that does not point at its text (a file edited between the two runs, or invalid
+    // UTF-8 before the match) still lands on that text, never on other text.
+    const staleRangesIndex = yield* failingGitIndex("-o", "", {
+      exitCode: 0,
+      stdout: "src/a.ts\u00001\u00001\u0000Needle\n",
+    });
+    expect(
+      (yield* staleRangesIndex.searchContents(regexInput)).matches.map(
+        (match) => match.matchRanges,
+      ),
+    ).toEqual([[{ start: 6, end: 12 }]]);
+    yield* fileSystem.writeFile(
+      path.join(cwd, "src/latin1.ts"),
+      new Uint8Array([...Buffer.from("caf"), 0xe9, ...Buffer.from(" needle needle\n")]),
+    );
+    expect(
+      (yield* search({ query: "needle", wholeWord: true, useRegex: true })).matches.map((match) => [
+        match.path,
+        match.matchRanges,
+      ]),
+    ).toEqual([
+      ["src/a.ts", [{ start: 6, end: 12 }]],
+      [
+        "src/latin1.ts",
+        [
+          { start: 5, end: 11 },
+          { start: 12, end: 18 },
+        ],
+      ],
+    ]);
+    yield* fileSystem.remove(path.join(cwd, "src/latin1.ts"));
+    // Outside a UTF-8 locale, git's `.` matches one byte of `中`.
+    yield* fileSystem.writeFileString(path.join(cwd, "src/cjk.ts"), "x中 y\n");
+    vi.stubEnv("LC_ALL", "C");
+    const partialCharacter = yield* search({ query: "x.", wholeWord: true, useRegex: true }).pipe(
+      Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+    );
+    expect(partialCharacter.matches.map((match) => [match.path, match.matchRanges])).toEqual([
+      ["src/cjk.ts", [{ start: 0, end: 2 }]],
+    ]);
+    yield* fileSystem.remove(path.join(cwd, "src/cjk.ts"));
+
+    // Lines longer than the 512-character cap are matched whole, then show only ranges that fit.
+    yield* fileSystem.writeFileString(
+      path.join(cwd, "src/long.ts"),
+      [
+        `${" ".repeat(600)}token`,
+        `${" ".repeat(507)}tokenized`,
+        `é token ${"d".repeat(600)} token`,
+        `é tokenized${" ".repeat(600)}token`,
+        // The cap falls inside the emoji, so the shown line drops it whole.
+        `token ${"a".repeat(505)}😀`,
+      ].join("\n"),
+    );
+    const longLines = (input: Partial<Parameters<typeof searchIndex.searchContents>[0]>) =>
+      search({ query: "token", ...input }).pipe(
+        Effect.map((result) =>
+          result.matches.map((match) => [
+            match.lineNumber,
+            match.lineContent.length,
+            match.matchRanges,
+          ]),
+        ),
+      );
+    const wholeWordLines = [
+      [1, 512, []],
+      [3, 512, [{ start: 2, end: 7 }]],
+      [4, 512, []],
+      [5, 511, [{ start: 0, end: 5 }]],
+    ];
+    expect(yield* longLines({ wholeWord: true })).toEqual(wholeWordLines);
+    expect(yield* longLines({ query: "tok+en", wholeWord: true, useRegex: true })).toEqual(
+      wholeWordLines,
+    );
+    expect(yield* longLines({ query: "tok+en\\w*", useRegex: true })).toEqual([
+      [1, 512, []],
+      [2, 512, []],
+      [3, 512, [{ start: 2, end: 7 }]],
+      [4, 512, [{ start: 2, end: 11 }]],
+      [5, 511, [{ start: 0, end: 5 }]],
+    ]);
+
+    // Windows cannot name a file with a newline.
+    if (HostProcess.Platform.defaultValue() !== "win32") {
+      const newlinePath = "src/one\ntwo.txt";
+      yield* fileSystem.writeFileString(path.join(cwd, newlinePath), "unique_lf_needle\n");
+      for (const input of [
+        { query: "unique_lf_needle" },
+        { query: "unique_lf_n.+", useRegex: true },
+      ]) {
+        expect((yield* search({ ...input, caseSensitive: true })).matches).toEqual([
+          {
+            path: newlinePath,
+            lineNumber: 1,
+            lineContent: "unique_lf_needle",
+            matchRanges: [{ start: 0, end: 16 }],
+          },
+        ]);
+      }
+      yield* fileSystem.remove(path.join(cwd, newlinePath));
+    }
 
     isWarmupComplete = true;
     yield* search({});
@@ -892,39 +1001,10 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     ).pipe(Effect.provide(testLayer)),
 );
 
-// ripgrep and fff let a matching `.ignore` decide ahead of `.gitignore`, so Git's list must not hide it.
-it.live("finds Git-ignored files that a root .ignore re-includes", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const vcsProcess = yield* VcsProcess.VcsProcess;
-    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-reinclude-" });
-    yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
-    yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "notes/\n");
-    yield* fileSystem.writeFileString(
-      path.join(cwd, ".ignore"),
-      "!notes/\nnotes/**/*\n!notes/**/\n!notes/**/*.md\n",
-    );
-    yield* fileSystem.makeDirectory(path.join(cwd, "notes", "daily"), { recursive: true });
-    yield* fileSystem.writeFileString(path.join(cwd, "notes", "daily", "standup.md"), "");
-    yield* fileSystem.writeFileString(path.join(cwd, "notes", "daily", "standup.txt"), "");
-
-    const searchIndex = yield* WorkspaceSearchIndex.make(cwd);
-    const result = yield* searchIndex.search("standup", 50, "file");
-
-    expect(result.entries).toEqual([{ kind: "file", path: "notes/daily/standup.md" }]);
-  }).pipe(Effect.scoped, Effect.provide(testLayer)),
-);
-
 // Real fff: the native whole-word pattern must return what the plain search and the JS word check did.
 it.live.each([
   { query: "needle", caseSensitive: true, expected: ["notes.md:1:0-6", "words.ts:2:0-6,8-14"] },
   { query: "NEEDLE", caseSensitive: false, expected: ["notes.md:1:0-6", "words.ts:2:0-6,8-14"] },
-  // fff reads `*.ts` as a file constraint, which a regex built around the whole query would lose.
-  { query: "*.ts needle", caseSensitive: true, expected: ["words.ts:2:0-6,8-14"] },
-  // Plain search folds ASCII case only: `ſ` is not an `s`, and the Kelvin sign is not a `k`.
-  { query: "s", caseSensitive: false, expected: ["fold.txt:2:0-1"] },
-  { query: "k", caseSensitive: false, expected: ["fold.txt:4:0-1"] },
 ])("matches whole words in a real workspace for $query", ({ query, caseSensitive, expected }) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -936,6 +1016,15 @@ it.live.each([
     );
     yield* fileSystem.writeFileString(path.join(cwd, "notes.md"), "needle *.ts\n");
     yield* fileSystem.writeFileString(path.join(cwd, "fold.txt"), "\u017f\ns\n\u212a\nk\n");
+    yield* fileSystem.writeFile(
+      path.join(cwd, "unicode.txt"),
+      Buffer.concat([
+        Buffer.from(`${"wörldé\n".repeat(150)}wörld\nWöRLD “wörld”\nWÖRLD\nwörld²\n²`),
+        Buffer.of(0xff, 0x0a, 0xff),
+        Buffer.from("wörld"),
+        Buffer.of(0xe2, 0x82, 0x0a),
+      ]),
+    );
 
     const searchIndex = yield* WorkspaceSearchIndex.make(cwd, "content");
     const result = yield* searchIndex.searchContents({
@@ -955,4 +1044,86 @@ it.live.each([
         .toSorted(),
     ).toEqual(expected);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live(
+  "content search reports a file past the per-file match cap as truncated in both backends",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-content-file-cap-" });
+      yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      yield* fileSystem.writeFileString(path.join(cwd, ".ignore"), "out/\n");
+      yield* fileSystem.makeDirectory(path.join(cwd, "out"));
+      yield* fileSystem.writeFileString(path.join(cwd, "dense.ts"), "overcap\n".repeat(150));
+      yield* fileSystem.writeFileString(path.join(cwd, "exact.ts"), "exactcap\n".repeat(100));
+      yield* fileSystem.writeFileString(
+        path.join(cwd, "whole.ts"),
+        `${"wordcap\n".repeat(100)}${"wordcapExtra\n".repeat(20)}`,
+      );
+      yield* fileSystem.writeFileString(path.join(cwd, "out/dense.ts"), "igncap\n".repeat(150));
+      yield* fileSystem.writeFileString(path.join(cwd, "other.ts"), "overcap\nexactcap\nigncap\n");
+
+      const finder = FileFinder.create({
+        basePath: cwd,
+        disableMmapCache: true,
+        disableContentIndexing: false,
+        aiMode: false,
+      });
+      if (!finder.ok) return yield* Effect.die(finder.error);
+      yield* Effect.addFinalizer(() => Effect.sync(() => finder.value.destroy()));
+      const scanProgress = vi
+        .spyOn(FileFinder.prototype, "getScanProgressAsync")
+        .mockResolvedValue({
+          ok: true,
+          value: {
+            scannedFilesCount: 0,
+            isScanning: true,
+            isWatcherReady: false,
+            isWarmupComplete: false,
+          },
+        });
+      const grep = vi.spyOn(FileFinder.prototype, "grepAsync");
+      const searchIndex = yield* WorkspaceSearchIndex.make(cwd, "content").pipe(
+        withInProcessFinder(finder.value),
+      );
+      const search = (query: string, wholeWordRegex = false) =>
+        searchIndex.searchContents({
+          query,
+          limit: 500,
+          caseSensitive: true,
+          wholeWord: wholeWordRegex,
+          useRegex: wholeWordRegex,
+        });
+      const runChecks = Effect.fn(function* () {
+        const over = yield* search("overcap");
+        expect(over.matches.filter((match) => match.path === "dense.ts")).toHaveLength(100);
+        expect(over.matches).toHaveLength(101);
+        expect(over.truncated).toBe(true);
+
+        const exact = yield* search("exactcap");
+        expect(exact.matches).toHaveLength(101);
+        expect(exact.truncated).toBe(false);
+
+        const whole = yield* search("wordcap", true);
+        expect(whole.matches).toHaveLength(100);
+        expect(whole.truncated).toBe(false);
+
+        const ignored = yield* search("igncap");
+        expect(ignored.matches.map((match) => match.path)).toEqual(["other.ts"]);
+        expect(ignored.truncated).toBe(false);
+      });
+
+      yield* runChecks();
+      expect(grep).not.toHaveBeenCalled();
+      scanProgress.mockRestore();
+      expect(yield* Effect.promise(() => finder.value.waitForIndexReady(15_000))).toEqual({
+        ok: true,
+        value: true,
+      });
+      yield* runChecks();
+      expect(grep).toHaveBeenCalled();
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

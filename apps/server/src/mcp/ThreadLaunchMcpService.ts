@@ -521,6 +521,8 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
         modelSelection,
         runtimeMode: startedRuntimeMode,
         interactionMode,
+        // A new thread inherits the caller's current tool selections.
+        ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
         workspaceStrategy: strategy ?? { type: "root" },
         ...(input.message === undefined && attachments.length === 0
           ? {}

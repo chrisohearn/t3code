@@ -35,6 +35,13 @@ const KNOWN_SHARED_DIRECTORIES = [
 
 // auth.lock guards the shadow home's private auth.json.
 const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+// Codex writes originator-partitioned catalogs as models_cache.<originator>.json.
+const PARTITIONED_MODELS_CACHE_PATTERN = /^models_cache\.[^.]+\.json$/;
+
+function isPrivateEntryName(entryName: string): boolean {
+  return PRIVATE_ENTRY_NAMES.has(entryName) || PARTITIONED_MODELS_CACHE_PATTERN.test(entryName);
+}
+
 // Finder maintains metadata separately for each directory, including shadow homes.
 const SHADOW_LOCAL_ENTRY_NAMES = new Set(["log", "memories", "memories_v2", "tmp", ".DS_Store"]);
 // Shadow homes may create local runtime locks first; replace them with shared links because they guard shared state.
@@ -502,7 +509,7 @@ function shadowLinkEntryNames(sharedEntryNames: ReadonlyArray<string>): Readonly
   const entries = new Set<string>(KNOWN_SHARED_DIRECTORIES);
   for (const entryName of sharedEntryNames) {
     if (
-      !PRIVATE_ENTRY_NAMES.has(entryName) &&
+      !isPrivateEntryName(entryName) &&
       !SHADOW_LOCAL_ENTRY_NAMES.has(entryName) &&
       !SQLITE_SIDECAR_PATTERN.test(entryName)
     ) {
@@ -735,8 +742,8 @@ export const inspectCodexShadowHome = Effect.fn("inspectCodexShadowHome")(functi
       }
     }
     if (listing._tag === "Success" && shadowReadOnly) {
-      for (const entryName of PRIVATE_ENTRY_NAMES) {
-        if (entryName === "auth.json") continue;
+      for (const entryName of listing.success) {
+        if (entryName === "auth.json" || !isPrivateEntryName(entryName)) continue;
         const linkPath = path.join(effectiveHomePath, entryName);
         const state = yield* readLinkState({ ...context, entryName, linkPath });
         if (state._tag === "Symlink") {
@@ -1019,17 +1026,23 @@ const materializeCodexShadowHomeUnlocked = Effect.fn("materializeCodexShadowHome
     { concurrency: "unbounded" },
   );
 
-  const sharedEntryNames = yield* fileSystem.readDirectory(layout.sharedHomePath).pipe(
-    Effect.catchTags({
-      PlatformError: (cause) =>
-        new CodexShadowHomeFileSystemError({
-          sharedHomePath: layout.sharedHomePath,
-          effectiveHomePath,
-          operation: "readDirectory",
-          path: layout.sharedHomePath,
-          cause,
-        }),
-    }),
+  const readDirectoryEntries = (directoryPath: string) =>
+    fileSystem.readDirectory(directoryPath).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          new CodexShadowHomeFileSystemError({
+            sharedHomePath: layout.sharedHomePath,
+            effectiveHomePath,
+            operation: "readDirectory",
+            path: directoryPath,
+            cause,
+          }),
+      }),
+    );
+
+  const [sharedEntryNames, shadowEntryNames] = yield* Effect.all(
+    [readDirectoryEntries(layout.sharedHomePath), readDirectoryEntries(effectiveHomePath)],
+    { concurrency: "unbounded" },
   );
   const entries = shadowLinkEntryNames(sharedEntryNames);
 
@@ -1094,16 +1107,16 @@ const materializeCodexShadowHomeUnlocked = Effect.fn("materializeCodexShadowHome
   }
 
   yield* Effect.forEach(
-    PRIVATE_ENTRY_NAMES,
+    shadowEntryNames,
     (entryName) =>
-      entryName === "auth.json"
-        ? Effect.void
-        : removePrivateSymlink({
+      entryName !== "auth.json" && isPrivateEntryName(entryName)
+        ? removePrivateSymlink({
             fileSystem,
             sharedHomePath: layout.sharedHomePath,
             effectiveHomePath,
             entryName,
-          }),
+          })
+        : Effect.void,
     { discard: true },
   );
 
@@ -1124,7 +1137,7 @@ const materializeCodexShadowHomeUnlocked = Effect.fn("materializeCodexShadowHome
   yield* Effect.forEach(
     entries,
     (entryName) => {
-      if (PRIVATE_ENTRY_NAMES.has(entryName)) {
+      if (isPrivateEntryName(entryName)) {
         return Effect.void;
       }
       return ensureSymlink({
