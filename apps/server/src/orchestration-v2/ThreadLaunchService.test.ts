@@ -1,3 +1,4 @@
+import { OrchestratorDispatchError } from "./Orchestrator.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -2003,7 +2004,7 @@ it.effect("fails a run whose preparation failure could not be stored until stora
               return Deferred.succeed(storageFull, undefined).pipe(
                 Effect.andThen(
                   Effect.fail(
-                    new Orchestrator.OrchestratorDispatchError({
+                    new OrchestratorDispatchError({
                       commandId: command.commandId,
                       commandType: command.type,
                       cause: new Error("SQLITE_FULL: database or disk is full"),

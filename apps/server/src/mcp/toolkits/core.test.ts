@@ -1,3 +1,4 @@
+import type { OrchestrationV2ServerCommand } from "@t3tools/contracts";
 import { ThreadToolkit } from "./thread/tools.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
 import type * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -1512,7 +1513,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
     expect(fromClient.structuredContent).toMatchObject({ currentThreadId: null });
 
     // A linked environment on an older version answers without the field.
-    const fromOlderPeer = yield* Schema.decodeUnknownEffect(
+    const fromOlderPeer = yield* Schema.decodeEffect(
       ThreadToolkit.tools.t3_thread_search.successSchema,
     )({
       matches: [],

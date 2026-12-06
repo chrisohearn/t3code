@@ -75,12 +75,13 @@ const CODEX_THREAD_SOURCE = {
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",
-} as const satisfies Record<TextGenerationOperations.Operation, string>;
+} as const satisfies Record<Exclude<TextGenerationOperations.Operation, "reviewApproval">, string>;
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
 const codexThreadSourceArgs = (
   snapshot: CodexTextGenerationSnapshot,
   operation: TextGenerationOperations.Operation,
 ) => {
+  if (operation === "reviewApproval") return [];
   const version =
     snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
   return version != null &&
