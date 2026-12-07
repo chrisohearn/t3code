@@ -30,6 +30,7 @@ function dispatchWasNotAccepted(
     case "OrchestratorCommandPreviouslyRejectedError":
     case "OrchestratorCommandIdConflictError":
     case "OrchestratorSubagentThreadReadOnlyError":
+    case "OrchestratorThreadMovedError":
     case "OrchestratorThreadAboveModeLimitError":
     case "OrchestratorProviderSelectionBusyError":
     case "OrchestratorRuntimeModeAboveCeilingError":
@@ -131,6 +132,12 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   incoming: OrchestrationV2Command,
   sender: { readonly managesProviders: boolean },
 ) {
+  if (incoming.type === "prepared-run.release" && incoming.worktreeCreation !== undefined)
+    return yield* new Orchestrator.OrchestratorCommandRejectedError({
+      commandId: incoming.commandId,
+      commandType: incoming.type,
+      cause: "Worktree creation evidence must come from server preparation.",
+    });
   const command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)

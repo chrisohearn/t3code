@@ -72,6 +72,26 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   return { type: "object", properties, required: [tag, ...requiredByAll] };
 };
 
+const isObjectMap = (branch: Json): branch is JsonObject =>
+  Predicate.isObject(branch) &&
+  branch.type === "object" &&
+  (branch.properties === undefined ||
+    (Predicate.isObject(branch.properties) && Object.keys(branch.properties).length === 0));
+
+const isArrayOfObjects = (branch: Json) =>
+  Predicate.isObject(branch) &&
+  branch.type === "array" &&
+  Predicate.isObject(branch.items) &&
+  branch.items.type === "object";
+
+/** Cursor's CallDynamicTool strips or corrupts a nested array-or-object union. Advertise the object map. */
+const preferObjectMapOverItemArray = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length !== 2) return undefined;
+  const objectMap = branches.find(isObjectMap);
+  const itemArray = branches.find(isArrayOfObjects);
+  return objectMap && itemArray ? objectMap : undefined;
+};
+
 const sourceProperty = (
   source: SchemaAST.AST | undefined,
   name: string,
@@ -115,7 +135,7 @@ const compact = (schema: Json, optional: boolean, source?: SchemaAST.AST): Json 
           !isJsonStringSchema(branch),
       );
     const nonNull = branches.filter((branch) => !isNullSchema(branch));
-    const merged = mergeTaggedObjects(nonNull);
+    const merged = mergeTaggedObjects(nonNull) ?? preferObjectMapOverItemArray(nonNull);
     const distinct = [
       ...(merged === undefined ? nonNull : [merged]),
       ...(branches.some(isNullSchema) ? [{ type: "null" }] : []),
@@ -130,6 +150,7 @@ const compact = (schema: Json, optional: boolean, source?: SchemaAST.AST): Json 
 /**
  * Compact advertised schemas keep explicit null clears, but omit synthesized optional nulls.
  * Tagged object unions merge for display; decoding still enforces each tag's required fields.
+ * Array-or-object map unions advertise the object-map form. Decoding accepts either.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
   compact(Tool.getJsonSchema(tool), false, tool.parametersSchema.ast) as ReturnType<

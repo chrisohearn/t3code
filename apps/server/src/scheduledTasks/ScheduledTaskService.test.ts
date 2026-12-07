@@ -7,7 +7,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it, vi } from "@effect/vitest";
 import {
-  CommandId,
   ProjectId,
   ProviderInstanceId,
   type ScheduledTask,
@@ -16,6 +15,7 @@ import {
   type ScheduledTaskUpsertInput,
   SecretRef,
   ThreadId,
+  CommandId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,6 +26,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -279,83 +280,86 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "treats a next_run_at corrupted before the dispatch re-read as not due instead of defecting the poll",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const now = "2026-09-09T12:00:00.000Z";
-      for (const row of [
-        { id: "run-a", next: now, status: "never" },
-        { id: "run-b-victim", next: now, status: "never" },
-        { id: "run-c", next: now, status: "never" },
-        { id: "run-d", next: now, status: "never" },
-      ]) {
-        yield* insertRow(sql, { ...row, enabled: 1 }, now);
-      }
-      yield* TestClock.setTime(Date.parse(now) + 1_000);
-      const dispatched = yield* Ref.make(0);
-      const lastDispatched = yield* Deferred.make<void>();
-      const releaseLast = yield* Deferred.make<void>();
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* Layer.build(
-            Layer.provideMerge(
-              ScheduledTaskService.layer,
-              Layer.mergeAll(
-                ManagedPolicy.layerTest(),
-                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                  launch: () =>
-                    Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
-                      Effect.andThen((n) =>
-                        n === 1
-                          ? sql`UPDATE scheduled_tasks
-                                SET next_run_at = ''
-                                WHERE task_id = 'run-b-victim'`.pipe(Effect.asVoid, Effect.orDie)
-                          : n === 3
-                            ? Deferred.succeed(lastDispatched, undefined).pipe(
-                                Effect.andThen(Deferred.await(releaseLast)),
-                              )
-                            : Effect.void,
-                      ),
-                      Effect.andThen(Effect.die(new Error("test launch failure"))),
-                    ),
-                }),
-                Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-                  namedProjectsRoot: "/projects",
-                  isScratchProject: () => Effect.succeed(false),
-                }),
-                Layer.mock(ThreadManagementService.ThreadManagementService)({}),
-                Layer.mock(SecretRequests.SecretRequests)({}),
-                NodeCrypto.layer,
-                Scheduler.layer,
-              ),
+const restartAfterInterruptedOnceRun = (accepted: boolean) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const runAt = "2026-09-09T12:00:00.000Z";
+    const startedAt = "2026-09-09T12:00:01.000Z";
+    yield* insertRow(
+      sql,
+      {
+        id: "once-interrupted",
+        next: runAt,
+        enabled: 1,
+        status: "running",
+        scheduleJson: `{"type":"once","runAt":"${runAt}"}`,
+      },
+      runAt,
+    );
+    yield* sql`UPDATE scheduled_tasks SET last_run_at = ${startedAt} WHERE task_id = 'once-interrupted'`;
+    if (accepted) {
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (${`scheduled-task:once-interrupted:${Date.parse(startedAt)}:scheduled`}, 'thread',
+          'thread:once', 'thread.launch', ${startedAt}, 1, 'accepted', NULL)
+      `;
+    }
+
+    yield* TestClock.setTime(Date.parse(startedAt) + 60_000);
+    const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(
+          Layer.provideMerge(
+            ScheduledTaskService.layer,
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                launch: (input) =>
+                  Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
+                    Effect.as({
+                      threadId: ThreadId.make("thread:once"),
+                      resumed: false,
+                    } as never),
+                  ),
+              }),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              NodeCrypto.layer,
+              Scheduler.layer,
             ),
-          );
-          yield* TestClock.adjust("6 seconds");
-          yield* Deferred.await(lastDispatched);
-          assert.equal(yield* Ref.get(dispatched), 3);
-          const rows = yield* sql<{
-            task_id: string;
-            last_run_status: string;
-            next_run_at: string | null;
-            run_count: number;
-          }>`SELECT task_id, last_run_status, next_run_at, run_count
-             FROM scheduled_tasks ORDER BY task_id`;
-          const byId = new Map(rows.map((row) => [row.task_id, row]));
-          const victim = byId.get("run-b-victim");
-          assert.equal(victim?.last_run_status, "never");
-          assert.equal(victim?.run_count, 0);
-          assert.equal(victim?.next_run_at, "");
-          for (const id of ["run-a", "run-c"]) {
-            const row = byId.get(id);
-            assert.equal(row?.last_run_status, "failed");
-            assert.equal(row?.run_count, 1);
-          }
-          yield* Deferred.succeed(releaseLast, undefined);
-        }),
-      );
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+          ),
+        );
+        yield* TestClock.adjust("6 seconds");
+      }),
+    );
+
+    const [row] = yield* sql<{
+      last_run_status: string;
+      next_run_at: string | null;
+    }>`SELECT last_run_status, next_run_at FROM scheduled_tasks WHERE task_id = 'once-interrupted'`;
+    return { launches: yield* Ref.get(launches), row };
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+it.effect("a one-time run a restart interrupted before dispatch still sends its prompt", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedOnceRun(false);
+    assert.deepEqual(launches, ["Run task"]);
+    assert.notEqual(row?.last_run_status, "failed");
+  }),
+);
+
+it.effect("a one-time run a restart interrupted after dispatch is not sent again", () =>
+  Effect.gen(function* () {
+    const { launches, row } = yield* restartAfterInterruptedOnceRun(true);
+    assert.deepEqual(launches, []);
+    assert.equal(row?.next_run_at, null);
+  }),
 );
 
 it.effect("thread cleanup notifies subscribers and a finishing run cannot recreate the task", () =>
@@ -479,6 +483,89 @@ it.effect.each([
     heldWarning: false,
   },
   { name: "completes", run: "completed", status: "succeeded", error: null, heldWarning: false },
+  {
+    name: "completes without the required structured output",
+    run: "completed",
+    status: "failed",
+    error: "The run ended without its required output.",
+    needsOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "completes with the required structured output",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    submitsOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "completes the same occurrence on its bounded continuation",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    continuationSubmits: true,
+    heldWarning: false,
+  },
+  {
+    name: "reports an incomplete checkpoint",
+    run: "completed",
+    status: "failed",
+    error: "The run submitted an incomplete checkpoint.",
+    needsOutput: true,
+    incompleteOutput: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a complete checkpoint for another occurrence",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossOccurrence: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a complete checkpoint naming another thread",
+    run: "completed",
+    status: "failed",
+    error: "The checkpoint does not belong to the original scheduled run.",
+    needsOutput: true,
+    submitsOutput: true,
+    crossThread: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a bare run after opting in",
+    run: "completed",
+    status: "failed",
+    error: "The scheduled run lost its required output schema.",
+    needsOutput: true,
+    bareRun: true,
+    heldWarning: false,
+  },
+  {
+    name: "continues two progressing checkpoints and then completes",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    needsOutput: true,
+    progresses: true,
+    heldWarning: false,
+  },
+  {
+    name: "rejects a higher revision that replaces resolved repository identities",
+    run: "completed",
+    status: "failed",
+    error: "The run submitted an incomplete checkpoint.",
+    needsOutput: true,
+    progresses: true,
+    replacesIdentity: true,
+    heldWarning: false,
+  },
   // The Jarvis inbox heartbeat failed this way on its first launch and still read as succeeded.
   {
     name: "fails workspace preparation on its first launch",
@@ -527,6 +614,13 @@ it.effect.each([
     error: "Weekly usage limit reached",
     heldWarning: true,
   },
+  {
+    name: "completes a held queued occurrence",
+    run: "completed",
+    status: "succeeded",
+    error: null,
+    heldWarning: true,
+  },
 ] as const)("a run that $name after its message was accepted records its outcome", (outcome) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:test");
@@ -535,15 +629,43 @@ it.effect.each([
     const joins = "joins" in outcome;
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make("");
+    const continuations = yield* Ref.make(0);
+    const requiredOutputSchema = "needsOutput" in outcome ? { type: "object" } : undefined;
     const run = {
       id: "run:2",
+      threadId,
       status: outcome.run,
+      ...(requiredOutputSchema === undefined || "bareRun" in outcome
+        ? {}
+        : { outputSchema: requiredOutputSchema }),
       rootNodeId: "node:root",
       completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
     };
     const layer = followerLayer(
       Layer.mock(ThreadManagementService.ThreadManagementService)({
-        sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
+        sendToThread: (input) =>
+          Effect.gen(function* () {
+            assert.deepEqual(input.outputSchema, requiredOutputSchema);
+            if (input.messageId.startsWith("scheduled-output-continuation:")) {
+              const originalMessageId = yield* Ref.get(sent);
+              const step = yield* Ref.get(continuations);
+              const revision =
+                "progresses" in outcome ? step + 1 : "incompleteOutput" in outcome ? 1 : 0;
+              assert.equal(
+                input.messageId,
+                `scheduled-output-continuation:${originalMessageId}:${revision}`,
+              );
+              assert.isTrue(input.respectSnooze);
+              assert.equal(input.scheduledTaskId, "task:quota");
+              assert.equal(input.createdBy, "system");
+              assert.equal(input.creationSource, "server");
+              assert.equal(input.mode, "queue");
+              yield* Ref.update(continuations, (count) => count + 1);
+              return { run: { id: `run:continuation:${step + 1}` } } as never;
+            }
+            yield* Ref.set(sent, input.messageId);
+            return {} as never;
+          }),
         // Deleted once its message was sent, so saving and dispatching still see the thread.
         getThreadShell: () =>
           Effect.map(Ref.get(sent), (messageId) =>
@@ -605,6 +727,41 @@ it.effect.each([
                 status: joins && input.runId === "run:3" ? "completed" : run.status,
                 completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
                 userMessageId: "",
+                ...("submitsOutput" in outcome ||
+                "incompleteOutput" in outcome ||
+                "progresses" in outcome ||
+                ("continuationSubmits" in outcome && input.runId === "run:continuation:1")
+                  ? {
+                      output: {
+                        value: {
+                          run_id: "crossOccurrence" in outcome ? "run:other" : "run:2",
+                          thread_id: "crossThread" in outcome ? "thread:other" : threadId,
+                          completion:
+                            "incompleteOutput" in outcome ||
+                            ("progresses" in outcome && input.runId !== "run:continuation:2")
+                              ? "incomplete"
+                              : "complete",
+                          ...("replacesIdentity" in outcome
+                            ? {
+                                progress: {
+                                  stage: input.runId === "run:continuation:1" ? 2 : 1,
+                                  outcome_resolved: true,
+                                  resolved_repositories: [
+                                    input.runId === "run:continuation:1"
+                                      ? "owner/new"
+                                      : "owner/old",
+                                  ],
+                                  resolved_issues: [],
+                                },
+                              }
+                            : {}),
+                          checkpoint_revision:
+                            input.runId === "run:continuation:1" && "progresses" in outcome ? 2 : 1,
+                        },
+                        submittedAt: "2026-01-01T00:00:00.000Z",
+                      },
+                    }
+                  : {}),
               },
               timedOut: false,
             } as never;
@@ -619,10 +776,11 @@ it.effect.each([
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert({
+      const taskInput = {
         id: ScheduledTaskId.make("task:quota"),
         title: "Quota bookkeeping",
         prompt: "Update the notes",
+        ...(requiredOutputSchema === undefined ? {} : { requiredOutputSchema }),
         enabled: true,
         schedule: { type: "interval", everyMs: 60_000 },
         projectId,
@@ -631,7 +789,21 @@ it.effect.each([
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
         interactionMode: "default",
-      });
+      } as const;
+      if (requiredOutputSchema !== undefined) {
+        const invalid = yield* service
+          .upsert({
+            ...taskInput,
+            requiredOutputSchema: {
+              type: "object",
+              properties: { completion: { const: "complete" } },
+              additionalProperties: false,
+            },
+          })
+          .pipe(Effect.flip);
+        assert.include(invalid.message, "must declare completion and run_id");
+      }
+      const { task } = yield* service.upsert(taskInput);
       const dispatched = yield* service.runNow({ id: task.id });
       if (outcome.heldWarning) {
         const sql = yield* SqlClient.SqlClient;
@@ -640,8 +812,16 @@ it.effect.each([
           WHERE task_id = ${task.id}`;
       }
       // Pending: the stored status stays the one before this run, a status every client knows.
-      assert.equal(dispatched.task.lastRunStatus, "never");
+      assert.equal(
+        dispatched.task.lastRunStatus,
+        "never",
+        dispatched.task.lastRunError ?? undefined,
+      );
       assert.equal(dispatched.task.runInProgressSince, dispatched.task.lastRunAt);
+      if (requiredOutputSchema !== undefined) {
+        const duplicate = yield* Effect.result(service.runNow({ id: task.id }));
+        assert.equal(duplicate._tag, "Failure");
+      }
       const settled = yield* service.subscribeList().pipe(
         Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
         Stream.filter((current) => current?.runInProgressSince === undefined),
@@ -655,6 +835,16 @@ it.effect.each([
         { status: outcome.status, error: outcome.error },
       );
       assert.equal(recorded?.runCount, 1);
+      assert.equal(
+        yield* Ref.get(continuations),
+        "replacesIdentity" in outcome
+          ? 1
+          : "progresses" in outcome
+            ? 2
+            : "needsOutput" in outcome && !("submitsOutput" in outcome) && !("bareRun" in outcome)
+              ? 1
+              : 0,
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -851,6 +1041,226 @@ it.effect("a run still going when the next one starts cannot overwrite the newer
       );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { status: "completed", result: "succeeded", error: null },
+  { status: "cancelled", result: "failed", error: "The run was cancelled." },
+  { status: "completed", result: "succeeded", error: null, progresses: true },
+] as const)("restart follows a $status checkpoint continuation without resending it", (scenario) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const id = ScheduledTaskId.make("task:required-restart");
+    const projectId = ProjectId.make("project:test");
+    const threadId = ThreadId.make("thread:required-restart");
+    const startedAt = "2026-11-12T17:44:47.869Z";
+    const schema = { type: "object" };
+    const messageId = `scheduled-task-message:${id}:${Date.parse(startedAt)}:scheduled`;
+    const progresses = "progresses" in scenario;
+    const continuationId = `scheduled-output-continuation:${messageId}:${progresses ? 2 : 0}`;
+    const incomplete = (revision: number) => ({
+      value: {
+        completion: "incomplete",
+        run_id: "run:original",
+        thread_id: threadId,
+        checkpoint_revision: revision,
+      },
+      submittedAt: startedAt,
+    });
+    const runs = [
+      {
+        id: "run:original",
+        threadId,
+        status: "completed",
+        userMessageId: messageId,
+        outputSchema: schema,
+        ...(progresses ? { output: incomplete(1) } : {}),
+      },
+      ...(progresses
+        ? [
+            {
+              id: "run:progress",
+              threadId,
+              status: "completed",
+              userMessageId: `scheduled-output-continuation:${messageId}:1`,
+              outputSchema: schema,
+              output: incomplete(2),
+            },
+          ]
+        : []),
+      {
+        id: "run:continuation",
+        threadId,
+        status: scenario.status,
+        userMessageId: continuationId,
+        outputSchema: schema,
+        ...(scenario.status === "completed"
+          ? {
+              output: {
+                value: { completion: "complete", run_id: "run:original", thread_id: threadId },
+                submittedAt: startedAt,
+              },
+            }
+          : {}),
+      },
+    ];
+    const ended = yield* Deferred.make<void>();
+    const sends = yield* Ref.make(0);
+    yield* insertRow(sql, { id, next: null, enabled: 1, status: "succeeded" }, startedAt);
+    yield* sql`
+      UPDATE scheduled_tasks
+      SET last_run_at = ${startedAt}, required_output_schema_json = ${JSON.stringify(schema)}
+      WHERE task_id = ${id}
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES (${messageId}, ${threadId}, 'run:original', 'user', 0, ${startedAt}, ${startedAt}, '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES
+        ('run:original', ${threadId}, 1, 'codex', 'completed', ${startedAt}, ${JSON.stringify(runs[0])})
+    `;
+    const layer = followerLayer(
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: () => Effect.succeed(threadShell(projectId)),
+        getProjectThreadRecords: () =>
+          Effect.succeed({
+            runs,
+            messages: [{ id: messageId, runId: "run:original" }],
+            turnItems: [],
+          } as never),
+        sendToThread: () => Ref.update(sends, (count) => count + 1).pipe(Effect.as({} as never)),
+        waitForThread: (input) =>
+          Deferred.await(ended).pipe(
+            Effect.as({
+              threadId,
+              run: { ...runs.find((run) => run.id === input.runId), completedAt: null },
+              timedOut: false,
+            } as never),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const settled = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((task) => task.id === id)),
+        Stream.filter((task) => task !== undefined && task.runInProgressSince === undefined),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      assert.isDefined((yield* service.list()).tasks[0]?.runInProgressSince);
+      yield* Deferred.succeed(ended, undefined);
+      const recorded = Option.getOrThrow(yield* Fiber.join(settled));
+      assert.equal(recorded?.lastRunStatus, scenario.result);
+      assert.equal(recorded?.lastRunError, scenario.error);
+      assert.equal(yield* Ref.get(sends), 0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("reads only the persisted last failed one-shot occurrence without dispatching", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const dueAt = "2026-11-12T17:00:00.000Z";
+    const earlier = "2026-11-12T17:44:47.869Z";
+    const startedAt = "2026-11-12T18:00:00.000Z";
+    const keys = [
+      { taskId: "task:scheduled", trigger: "scheduled", deliveryId: null },
+      { taskId: "task:manual", trigger: "manual", deliveryId: null },
+      { taskId: "task:webhook", trigger: "webhook", deliveryId: "delivery-1" },
+      { taskId: "task:lost", trigger: "scheduled", deliveryId: null },
+    ] as const;
+    const addRun = (taskId: string, key: string, ordinal: number) =>
+      Effect.gen(function* () {
+        const messageId = `scheduled-task-message:${taskId}:${key}`;
+        const threadId = `thread:${taskId}`;
+        const runId = `run:${messageId}`;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES (${messageId}, ${threadId}, 'run:promoted', 'user', 0, ${startedAt}, ${startedAt},
+            ${JSON.stringify({ scheduledTaskId: taskId })})
+      `;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES (${runId}, ${threadId}, ${ordinal}, 'codex', 'cancelled', ${startedAt},
+          ${JSON.stringify({ userMessageId: messageId })})
+      `;
+        return { messageId, threadId, runId };
+      });
+    const expected = new Map();
+    for (const { taskId, trigger, deliveryId } of keys) {
+      yield* insertRow(
+        sql,
+        {
+          id: taskId,
+          next: null,
+          enabled: 1,
+          status: "failed",
+          scheduleJson: JSON.stringify({ type: "once", runAt: dueAt }),
+        },
+        earlier,
+      );
+      yield* sql`
+        UPDATE scheduled_tasks SET last_run_at = ${startedAt},
+          last_run_webhook_delivery_id = ${deliveryId} WHERE task_id = ${taskId}
+      `;
+      yield* addRun(taskId, `${Date.parse(earlier)}:scheduled`, 1);
+      if (taskId === "task:lost") {
+        expected.set(taskId, { status: "unknown", startedAt });
+        continue;
+      }
+      const original = yield* addRun(
+        taskId,
+        deliveryId === null ? `${Date.parse(startedAt)}:${trigger}` : `webhook:${deliveryId}`,
+        2,
+      );
+      expected.set(taskId, {
+        status: "known",
+        startedAt,
+        trigger,
+        ...original,
+        ...(deliveryId === null ? {} : { deliveryId }),
+      });
+    }
+    const { tasks } = yield* service.list();
+    let occurrenceQueries = 0;
+    const readScoped = (scope: typeof tasks) =>
+      service.reliability(scope).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          if (statement.compile()[0].includes("WITH occurrences AS")) occurrenceQueries += 1;
+          return Effect.succeed(statement);
+        }),
+        Effect.map(
+          (entries) => new Map(entries.map((entry) => [entry.taskId, entry.lastFailedOccurrence])),
+        ),
+      );
+    const read = readScoped(tasks);
+    assert.deepEqual(yield* read, expected);
+    assert.equal(occurrenceQueries, 1);
+    assert.deepEqual(
+      yield* readScoped(tasks.filter((task) => task.id === "task:manual")),
+      new Map([["task:manual", expected.get("task:manual")]]),
+    );
+    assert.equal(occurrenceQueries, 2);
+    assert.deepEqual(yield* readScoped([]), new Map());
+    assert.equal(occurrenceQueries, 2);
+    assert.deepEqual(yield* read, expected);
+    // Two persisted dispatch kinds for one start do not establish either identity.
+    yield* addRun("task:scheduled", `${Date.parse(startedAt)}:manual`, 3);
+    assert.deepEqual((yield* read).get("task:scheduled"), { status: "unknown", startedAt });
+  }).pipe(
+    Effect.provide(
+      followerLayer(Layer.mock(ThreadManagementService.ThreadManagementService)({})).pipe(
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+      ),
+    ),
+  ),
 );
 
 it.effect("a restart finds each trigger's run again and records how it ended", () =>

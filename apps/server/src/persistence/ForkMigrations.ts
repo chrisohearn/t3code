@@ -20,6 +20,7 @@ import ForkMigration0015 from "./ForkMigrations/015_ScheduledRunHistoryIndex.ts"
 import ForkMigration0016 from "./ForkMigrations/016_ThreadRolesAndPresets.ts";
 import ForkMigration0017 from "./ForkMigrations/017_ApprovalAutoReview.ts";
 import ForkMigration0018 from "./ForkMigrations/018_ProjectSettingsSyncOutbox.ts";
+import ForkMigration0019 from "./ForkMigrations/019_ScheduledTaskRequiredOutput.ts";
 // Fork-only migrations, recorded in their own table so upstream keeps every id in
 // effect_sql_migrations. They run after all upstream migrations. Add new ones here, never in
 // Migrations.ts, and never rename one: the repair below finds old rows by name. See FORK.md.
@@ -42,6 +43,7 @@ const forkMigrationEntries = [
   [16, "ThreadRolesAndPresets", ForkMigration0016],
   [17, "ApprovalAutoReview", ForkMigration0017],
   [18, "ProjectSettingsSyncOutbox", ForkMigration0018],
+  [19, "ScheduledTaskRequiredOutput", ForkMigration0019],
 ] as const;
 
 export const FORK_MIGRATIONS_TABLE = "t3_fork_migrations";
@@ -185,8 +187,8 @@ const readForkHistory = Effect.gen(function* () {
 
 const runForkMigrator = Migrator.make({});
 
-/** Runs pending fork migrations. Call after upstream's migrations and the history repair. */
-export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
+/** Fails when the fork-table history would make the fork migrator skip a migration. Read-only. */
+export const assertForkHistoryIntact = Effect.fn("assertForkHistoryIntact")(function* () {
   const problems = forkHistoryProblems(yield* readForkHistory);
   if (problems.length > 0) {
     return yield* new Migrator.MigrationError({
@@ -194,6 +196,11 @@ export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
       message: `This database's fork migration history would skip fork migrations: ${problems.join(", ")}. It was probably written by a different fork build.`,
     });
   }
+});
+
+/** Runs pending fork migrations. Call after upstream's migrations and the history repair. */
+export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {
+  yield* assertForkHistoryIntact();
   return yield* runForkMigrator({
     table: FORK_MIGRATIONS_TABLE,
     loader: Migrator.fromRecord(

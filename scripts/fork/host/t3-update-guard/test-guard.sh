@@ -146,6 +146,7 @@ rm -f "$GUARD_STATE/healthy/1.json" "$GUARD_STATE/bad/2" "$GUARD_STATE/last-roll
 # No real service calls, installs, or network calls below.
 manager_ready() { echo manager >> "$root/calls"; return 0; }
 active_version() { echo 1; }; is_trusted() { return 0; }; latest_release() { echo 1; }
+is_bad() { return 1; }
 service_version() { echo 1; }
 # The host's kernel log and processes must not decide the outcome; the real check is tested below.
 eval "real_kernel_hang_signs () $(declare -f kernel_hang_signs | tail -n +2)"
@@ -156,6 +157,47 @@ cmd_update >/dev/null || fail hold
 [[ ! -e "$root/calls" ]] || fail 'hold contacted manager'
 pass 'automatic hold blocks all service and download activity'
 rm "$AUTO_HOLD"
+
+# A typed health-recovery hold stays closed until the exact held build is serving.
+active_version() { echo 1.0.0; }; latest_release() { echo 1.0.0; }
+printf '%s health-recovery 1.0.0 selected build is not serving\n' "$(date -Is)" >"$AUTO_HOLD"
+service_version() { echo ''; }
+cmd_update >/dev/null || fail 'unresolved recovery hold handling failed'
+[[ -f "$AUTO_HOLD" ]] || fail 'unresolved health-recovery hold was cleared'
+pass 'health-recovery hold remains while the exact build is not serving'
+
+# Once the same trusted, non-bad build has served from the active unit, the timer can archive
+# that recovery hold and continue through the ordinary update path.
+service_version() { echo 1.0.0; }; service_uptime() { echo 100; }
+cmd_update >/dev/null || fail 'resolved recovery hold did not continue through update checks'
+[[ ! -e "$AUTO_HOLD" ]] || fail 'resolved health-recovery hold remained active'
+compgen -G "$AUTO_HOLD.cleared-recovered-*" >/dev/null || fail 'resolved hold was not retained in the archive'
+pass 'resolved health-recovery hold is archived after fresh service proof'
+
+# A replacement hold written while health is being probed belongs to the new fault/operator.
+# Reconciliation must not archive it based on the identity it read before those probes.
+printf '%s health-recovery 1.0.0 selected build is not serving\n' "$(date -Is)" >"$AUTO_HOLD"
+archives_before=$(find "$(dirname "$AUTO_HOLD")" -maxdepth 1 -name 'automatic-updates-held.cleared-recovered-*' | wc -l)
+service_version() {
+  hold_updates 'operator requested pause during health probe'
+  echo 1.0.0
+}
+cmd_update >/dev/null || fail 'replacement hold handling failed'
+grep -q 'operator requested pause during health probe' "$AUTO_HOLD" || fail 'replacement hold was archived or overwritten'
+archives_after=$(find "$(dirname "$AUTO_HOLD")" -maxdepth 1 -name 'automatic-updates-held.cleared-recovered-*' | wc -l)
+[[ "$archives_after" == "$archives_before" ]] || fail 'replacement hold was archived as recovered'
+pass 'health-recovery reconciliation preserves a replacement hold written during probes'
+rm "$AUTO_HOLD"
+service_version() { echo 1.0.0; }
+
+# Untyped holds include operator pauses and other unresolved faults; recovery never clears them.
+printf '%s operator requested pause\n' "$(date -Is)" >"$AUTO_HOLD"
+cmd_update >/dev/null || fail 'manual pause handling failed'
+grep -q 'operator requested pause' "$AUTO_HOLD" || fail 'manual pause was replaced or cleared'
+pass 'automatic reconciliation preserves an explicit manual pause'
+rm "$AUTO_HOLD"
+active_version() { echo 1; }; service_version() { echo 1; }; latest_release() { echo 1; }
+
 manager_ready() { return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'manager failure accepted'
 [[ -f "$AUTO_HOLD" ]] || fail 'missing circuit breaker'
@@ -176,6 +218,10 @@ cmd_update >/dev/null || fail healthy
 pass 'healthy latest is a successful no-op'
 latest_release() { echo 2; }; is_bad() { return 1; }; is_healthy() { return 0; }
 release_binary_sha() { echo 1234; }
+mkdir -p "$(dirname "$DB")"; : >"$DB"
+# Service-transition fixtures simulate a host that passed the filesystem preflight.
+real_snapshot_preflight_reflink=$(declare -f snapshot_preflight_reflink)
+snapshot_preflight_reflink() { return 0; }
 svc() { echo "$*" >> "$root/svc"; return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'failed stop accepted'
 [[ "$(head -1 "$root/svc")" == 'stop --no-block t3code.service' ]] || fail 'unexpected service calls'
@@ -283,15 +329,16 @@ stat_is_exiting_d '123 (node) D 1 1 1 0 -1 4194368 0 0' && fail 'plain D state c
 stat_is_exiting_d '123 (node) S 1 1 1 0 -1 4194372 0 0' && fail 'sleeping task counted'
 pass '/proc stat parsing finds D state with PF_EXITING, whatever the comm'
 
-printf '%s\nrun r1 A\nrun r9 B\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" > "$PRE_RESTART"
+long_thread=mcp:launch:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+printf '%s\nrun r1 A\nrun r9 %s\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" "$long_thread" > "$PRE_RESTART"
 sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r2','A','running','$(now '-1 minute')',null,'{\"restartContinuationOfRunId\":\"r1\"}');
-  insert into orchestration_v2_projection_runs values ('r10','B','running','$(now '-1 minute')',null,'{}');
+  insert into orchestration_v2_projection_runs values ('r10','$long_thread','running','$(now '-1 minute')',null,'{}');
   insert into orchestration_v2_projection_runtime_requests values ('q2','cancelled','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q3','expired','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q4','resolved','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q5','cancelled','$(now '-1 minute')');"
 s=$(recovery_summary)
-[[ "$s" == '1/2 interrupted run(s) continued; not continued: B; 2 pending request(s) lost' ]] || fail "summary: $s"
+[[ "$s" == "1/2 interrupted run(s) continued; not continued: $long_thread; 2 pending request(s) lost" ]] || fail "summary: $s"
 [[ ! -e "$PRE_RESTART" ]] || fail 'pre-restart record kept after summary'
 pass 'recovery summary matches continuations to their runs and counts only requests pending at the stop'
 printf '%s\n' "$(now)" > "$PRE_RESTART"
@@ -450,6 +497,7 @@ pass 'shadow-only rollback failure restarts the database-compatible build withou
 exec 9>&-
 (
   source "$root/functions"
+  snapshot_preflight_reflink() { return 0; }
   sim_active_version=1
   manager_ready() { return 0; }
   latest_release() { echo 2; }
@@ -468,7 +516,9 @@ exec 9>&-
   service_uptime() { echo 100; }
   installed() { return 0; }
   wait_inactive() { return 0; }
-  snapshot_db() { echo "$root/snap"; }
+  mkdir -p "$T3HOME/userdata" "$root/snap"
+  printf 'update source fixture\n' >"$T3HOME/userdata/statev2.sqlite"
+  snapshot_db() { printf 'update snapshot fixture\n' >"$root/snap/statev2.sqlite"; echo "$root/snap"; }
   binary_of() { echo "$root/versions/$1/t3"; }
   svc() {
     echo "$*" >>"$root/redirect-svc"
@@ -519,6 +569,64 @@ eval "$real_systemctl"; eval "$real_svc"; eval "$real_snapshot_db"; eval "$real_
 eval "$real_restore_db"; eval "$real_restart_on"; eval "$real_notify"; eval "$real_report"
 eval "$real_wait_for_continuations"; eval "$real_recovery_summary"; eval "$real_last_fatal"
 eval "$real_binary_for_shadow_rollback"
+source <(sed -n '/^snapshot_db() {/,/^}/p' "$root/functions")
+(
+  T3HOME="$root/snapshot-fixture"
+  mkdir -p "$T3HOME/userdata" "$root/failing-copy-bin"
+  SNAPSHOTS="$T3HOME/runtime/guard-db-snapshots"
+  printf 'snapshot source fixture\n' >"$T3HOME/userdata/statev2.sqlite"
+  DB="$T3HOME/userdata/statev2.sqlite"
+  cat >"$root/failing-copy-bin/cp" <<'EOF'
+#!/bin/bash
+exit 42
+EOF
+  chmod +x "$root/failing-copy-bin/cp"
+  PATH="$root/failing-copy-bin:$PATH"
+  eval "$real_snapshot_preflight_reflink"
+  if snapshot_preflight_reflink >/dev/null 2>&1; then exit 1; fi
+  [[ -z "$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -name '.reflink-preflight.*' -print -quit)" ]] || exit 1
+  if snapshot_db diagnostic-copy >/dev/null 2>"$root/snapshot-copy-failure.log"; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-copy' -print -quit)
+  [[ -n "$diagnostic_dir" && -f "$diagnostic_dir/snapshot-copy-failure.json" ]] || { find "$SNAPSHOTS" -maxdepth 2 -ls >&2; cat "$root/snapshot-copy-failure.log" >&2; exit 1; }
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == copy && \
+     "$(jq -r '.basename' "$diagnostic_dir/snapshot-copy-failure.json")" == statev2.sqlite && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 42 && \
+     "$(jq -r '.sourceIdentity.sizeBytes' "$diagnostic_dir/snapshot-copy-failure.json")" == "$(stat -c %s "$T3HOME/userdata/statev2.sqlite")" ]] || exit 1
+  grep -q 'exit 42' "$root/snapshot-copy-failure.log" || exit 1
+  cat >"$root/failing-copy-bin/cmp" <<'EOF'
+#!/bin/bash
+exit "${CMP_EXIT:-1}"
+EOF
+  cat >"$root/failing-copy-bin/cp" <<'EOF'
+#!/bin/bash
+exec /usr/bin/cp "${@/--reflink=always/--reflink=auto}"
+EOF
+  snapshot_db diagnostic-copy-retry retain-all "$diagnostic_dir" skip-compare >/dev/null || exit 1
+  failure_archive=$(find "$GUARD_STATE/snapshot-receipts" -mindepth 1 -maxdepth 1 -type f -name 'copy-failure-*.json' -print -quit)
+  [[ -n "$failure_archive" && "$(jq -r '.exitCode' "$failure_archive")" == 42 ]] || exit 1
+  chmod +x "$root/failing-copy-bin/cmp"
+  PATH="${PATH#"$root/failing-copy-bin:"}"
+  PATH="$root/failing-copy-bin:$PATH"
+  if CMP_EXIT=1 snapshot_db diagnostic-compare-different >/dev/null 2>&1; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-compare-different' -print -quit)
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == compare-different && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 1 ]] || exit 1
+  if CMP_EXIT=2 snapshot_db diagnostic-compare-io >/dev/null 2>&1; then exit 1; fi
+  diagnostic_dir=$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -type d -name '*-diagnostic-compare-io' -print -quit)
+  [[ "$(jq -r '.stage' "$diagnostic_dir/snapshot-copy-failure.json")" == compare-io && \
+     "$(jq -r '.exitCode' "$diagnostic_dir/snapshot-copy-failure.json")" == 2 ]] || exit 1
+  snapshot=$(snapshot_db ordinary-update retain-all "" skip-compare) || exit 1
+  mkdir -p "$root/snapshot-receipts" && chmod 700 "$root/snapshot-receipts"
+  receipt="$root/snapshot-receipts/update-fixture.json"
+  snapshot_update_receipt_create "$receipt" "$snapshot" 2.0.0 || exit 1
+  [[ "$(jq -r '.status' "$receipt")" == copied && \
+     "$(jq -r '.files[0].snapshotIdentity.sizeBytes' "$receipt")" == "$(stat -c %s "$snapshot/statev2.sqlite")" ]] || exit 1
+  snapshot_update_receipt_finalize "$receipt" "$snapshot" 2.0.0 2026-12-05T01:00:00.000Z || exit 1
+  [[ "$(jq -r '.status' "$receipt")" == captured && \
+     "$(jq -r '.verifiedAfterRestart.servingVersion' "$receipt")" == 2.0.0 && \
+     "$(jq -r '.files[0].sha256 | length' "$receipt")" == 64 ]] || exit 1
+) || fail 'snapshot copy failure did not retain a stage-specific receipt and source identity'
+pass 'snapshot failures retain typed stage receipts; ordinary capture fsyncs a copy receipt then hashes after restart'
 rm -f "$root/shadow-rollback-svc" "$root/shadow-rollback-cli" "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 rm -f "$GUARD_STATE/rejected/2"
 active_version() { echo 1; }; latest_release() { echo 1; }; service_version() { echo 1; }
@@ -560,6 +668,7 @@ source <(sed -n '/^restore_db() {/,/^}/p' "$root/functions")
 service_version() { echo 1; }; active_version() { echo 1; }; rm -f "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 
 # prove never records a build the update marked bad, and skips while an update holds the lock.
+eval "$real_snapshot_preflight_reflink"
 # Earlier tests ran cmd_update in this shell, which still holds the service lock on fd 9.
 exec 9>&-
 (
@@ -1013,6 +1122,55 @@ for path in sys.argv[1:]:
   [[ -z "$(grep '^stop ' "$root/snapshot-svc" 2>/dev/null || true)" ]] || fail 'snapshot stopped before the final post-drain census passed'
   grep -q 'runs=1' "$root/snapshot-fenced-census.out" || fail 'post-drain census omitted the admitted preparing run'
   sqlite3 "$DB" "delete from orchestration_v2_projection_runs;"
+
+  write_hold 'fixture original hold'
+  mkdir -p "$GUARD_STATE/snapshot-receipts" && chmod 700 "$GUARD_STATE/snapshot-receipts"
+  printf '{"operationId":"conflicting-op","snapshotPoint":"prior-point"}\n' >"$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  chmod 600 "$GUARD_STATE/snapshot-receipts/conflicting-op.json"
+  if cmd_queue_snapshot conflicting-op requested-point >/dev/null 2>&1; then fail 'queue reused an operation ID with a receipt for another point'; fi
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'incompatible receipt occupied the queue slot'
+  cmd_queue_snapshot fresh-after-conflict before-stock-switch >/dev/null || fail 'fresh request could not use the queue after incompatible admission'
+  [[ "$(jq -r '.operationId' "$SNAPSHOT_QUEUE")" == fresh-after-conflict ]] || fail 'fresh request was not written after incompatible admission'
+  write_hold 'fixture replacement after incompatible admission'
+  cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate fresh queue after the hold changed'
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'fresh queue remained after its hold changed'
+  pass 'queued snapshot admission rejects a mismatched receipt without consuming the queue slot'
+
+  write_hold 'fixture original hold'
+  cmd_queue_snapshot stale-queue before-stock-switch >/dev/null
+  write_hold 'fixture replacement hold'
+  cmd_update >"$root/snapshot-queue.out" || fail 'timer failed to invalidate stale queue'
+  [[ ! -e "$SNAPSHOT_QUEUE" ]] || fail 'stale queued request still exists'
+  [[ ! -s "$root/snapshot-svc" ]] || fail 'stale queued request touched the service'
+  cmd_queue_snapshot hold-race before-stock-switch >/dev/null
+  (
+    original_idle_receipt=$(declare -f snapshot_receipt_set_idle_evidence | sed '1s/snapshot_receipt_set_idle_evidence/original_idle_receipt/')
+    eval "$original_idle_receipt"
+    snapshot_receipt_set_idle_evidence() {
+      original_idle_receipt "$@" && write_hold 'fixture hold changed at stop boundary'
+    }
+    if cmd_update >"$root/snapshot-hold-race.out" 2>&1; then fail 'changed hold passed final stop boundary'; fi
+  ) || fail 'queued snapshot did not fence the stop against a concurrent hold replacement'
+  grep -q 'hold changed before stop' "$root/snapshot-hold-race.out" || fail 'did not exercise the final hold check'
+  [[ ! -s "$root/snapshot-svc" ]] || fail 'hold replacement caused a service effect'
+  cmd_update >/dev/null || fail 'timer did not retire the invalidated request'
+  write_hold 'fixture replacement hold'
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null || fail 'queue replay was not idempotent'
+  if cmd_queue_snapshot competing before-stock-switch >/dev/null 2>&1; then fail 'queue accepted a second request'; fi
+  sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('queued-busy','thread','preparing','2026-11-27T00:00:00.000Z',null,'{}');"
+  if cmd_update >/dev/null 2>&1; then fail 'queued snapshot was not deferred while busy'; fi
+  [[ -f "$SNAPSHOT_QUEUE" && ! -s "$root/snapshot-svc" ]] || fail 'busy queue was lost or touched the service'
+  sqlite3 "$DB" "delete from orchestration_v2_projection_runs;"
+  cmd_update >"$root/snapshot-out" || fail 'timer did not finish its queued snapshot'
+  [[ ! -e "$SNAPSHOT_QUEUE" && "$(cat "$AUTO_HOLD")" == 'fixture replacement hold' ]] || fail 'timer did not retire only the queue'
+  # A retry after the worker has completed but before it removed the queue must
+  # return the existing receipt, even if another hold replaced the original.
+  cmd_queue_snapshot snapshot-op before-stock-switch >/dev/null
+  write_hold 'fixture hold after completed capture'
+  cmd_update >"$root/snapshot-out" || fail 'timer did not reconcile the completed receipt'
+  [[ ! -e "$SNAPSHOT_QUEUE" && "$(cat "$AUTO_HOLD")" == 'fixture hold after completed capture' ]] ||
+    fail 'completed receipt did not retire only the queue'
 
   cmd_snapshot snapshot-op before-stock-switch >"$root/snapshot-out" || fail 'snapshot-only command failed in the isolated service fixture'
   out=$(cat "$root/snapshot-out")

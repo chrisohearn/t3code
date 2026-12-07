@@ -169,6 +169,21 @@ function readRemoteAddressFromSource(source: unknown): string | undefined {
 const isLoopbackIpAddress = (address: string): boolean =>
   (NodeNet.isIPv4(address) && address.startsWith("127.")) || address === "::1";
 
+export function isDirectNumericLoopbackRequest(
+  request: HttpServerRequest.HttpServerRequest,
+): boolean {
+  const peer = readRemoteAddressFromSource(request.source);
+  const host = request.headers.host ?? "";
+  return (
+    peer !== undefined &&
+    isLoopbackIpAddress(peer) &&
+    /^(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/u.test(host) &&
+    !Object.keys(request.headers).some(
+      (name) => name === "forwarded" || name.startsWith("x-forwarded-"),
+    )
+  );
+}
+
 // A loopback peer is a local reverse proxy (Tailscale Serve); trust only the entry it appended.
 function resolveClientIpAddress(request: HttpServerRequest.HttpServerRequest): string | undefined {
   const peer = readRemoteAddressFromSource(request.source);

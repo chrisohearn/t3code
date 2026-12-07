@@ -6,13 +6,17 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
 import { chromium, type Browser } from "playwright-core";
 
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
 // does for every upgrading user. It holds one project and two threads, nothing else.
 const FIXTURE_DB = NodePath.join(import.meta.dirname, "fixtures/desktop-launch/statev2.sqlite");
+const PROJECT_TITLE = "Launch Check";
 const THREAD_TITLE = "Release launch check";
 const THREAD_MESSAGE = "The release opens and shows this thread.";
 const STEP_TIMEOUT_MS = 60_000;
@@ -23,19 +27,34 @@ const { values } = NodeUtil.parseArgs({
     // An unpackaged app directory for a plain Electron executable, as PR CI runs it.
     app: { type: "string" },
     "artifacts-dir": { type: "string" },
+    fixture: { type: "string" },
+    snapshot: { type: "string" },
+    "require-clean-shutdown": { type: "boolean" },
   },
 });
 const executable = values.executable;
 if (!executable)
   throw new Error(
-    "Usage: smoke-desktop-app.ts --executable <app> [--app <dir>] [--artifacts-dir <dir>]",
+    "Usage: smoke-desktop-app.ts --executable <app> [--app <dir>] [--artifacts-dir <dir>] [--fixture <standalone-db>] [--snapshot <db>] [--require-clean-shutdown]",
   );
 const artifactsDir = NodePath.resolve(values["artifacts-dir"] ?? "desktop-launch-check");
+
+if (values.fixture) {
+  const wal = NodeFS.statSync(`${values.fixture}-wal`, { throwIfNoEntry: false });
+  if (wal && wal.size > 0) {
+    throw new Error(
+      "--fixture requires a standalone SQLite snapshot. Use SQLite backup to include WAL data.",
+    );
+  }
+}
 
 const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-desktop-launch-"));
 const t3Home = NodePath.join(home, "t3");
 NodeFS.mkdirSync(NodePath.join(t3Home, "userdata"), { recursive: true });
-NodeFS.copyFileSync(FIXTURE_DB, NodePath.join(t3Home, "userdata/statev2.sqlite"));
+const databasePath = NodePath.join(t3Home, "userdata/statev2.sqlite");
+NodeFS.copyFileSync(values.fixture ?? FIXTURE_DB, databasePath);
+const windows = Effect.runSync(HostProcess.Platform) === "win32";
+const gracefulShutdown = values["require-clean-shutdown"] === true || values.snapshot !== undefined;
 
 // Packaged builds turn off Electron's Node inspector fuse, so Playwright's `_electron.launch`
 // (which attaches through `--inspect`) never connects. Chromium's DevTools port still works.
@@ -68,6 +87,8 @@ let step = "launching the app";
 let child: NodeChildProcess.ChildProcess | undefined;
 let browser: Browser | undefined;
 try {
+  // The packaged Windows app can otherwise register the temporary CLI in the account's PATH.
+  if (windows) NodeFS.writeFileSync(NodePath.join(t3Home, "userdata/cli-command-first-launch"), "");
   child = NodeChildProcess.spawn(
     executable,
     [
@@ -75,6 +96,7 @@ try {
       // Linux CI runners do not allow the Chromium sandbox's user namespaces.
       "--no-sandbox",
       "--remote-debugging-port=0",
+      "--enable-logging=stderr",
     ],
     {
       stdio: ["ignore", "inherit", "pipe"],
@@ -82,6 +104,12 @@ try {
       // main process on a keychain dialog. macOS keeps its Electron profile in the runner's HOME.
       env: {
         ...process.env,
+        ...(windows
+          ? {
+              APPDATA: NodePath.join(home, "appdata"),
+              LOCALAPPDATA: NodePath.join(home, "localappdata"),
+            }
+          : {}),
         XDG_CONFIG_HOME: NodePath.join(home, ".config"),
         XDG_DATA_HOME: NodePath.join(home, ".local/share"),
         T3CODE_HOME: t3Home,
@@ -100,8 +128,11 @@ try {
   const page =
     context.pages()[0] ?? (await context.waitForEvent("page", { timeout: STEP_TIMEOUT_MS }));
   try {
-    step = `finding "${THREAD_TITLE}" in the sidebar`;
-    const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
+    step = `finding "${THREAD_TITLE}" in project "${PROJECT_TITLE}" in the sidebar`;
+    const thread = page
+      .locator("li[data-thread-item]")
+      .filter({ has: page.getByText(PROJECT_TITLE, { exact: true }) })
+      .filter({ has: page.getByText(THREAD_TITLE, { exact: true }) });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
     await thread.click();
@@ -113,7 +144,9 @@ try {
       .catch(() => {});
     throw error;
   }
-  console.log("Desktop launch check passed: the app opened and showed the seeded thread.");
+  console.log(
+    "Desktop launch check passed: the app opened the seeded project and showed the original message.",
+  );
 } catch (error) {
   console.error(`Desktop launch check failed while ${step}.`);
   NodeFS.mkdirSync(artifactsDir, { recursive: true });
@@ -129,13 +162,42 @@ try {
   }
   process.exitCode = 1;
 } finally {
-  await browser?.close().catch(() => {});
-  if (child && child.exitCode === null && child.signalCode === null) {
-    // Let the app quit cleanly, but a hung app never does; kill it so the job does not wait.
-    const exited = new Promise((resolve) => child?.once("exit", resolve));
-    child.kill("SIGTERM");
-    await Promise.race([exited, NodeTimersPromises.setTimeout(10_000, undefined, { ref: false })]);
-    child.kill("SIGKILL");
+  try {
+    if (gracefulShutdown && browser && child?.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child?.once("exit", resolve));
+      void browser
+        .newBrowserCDPSession()
+        .then((session) => session.send("Browser.close"))
+        .catch(() => {});
+      await Promise.race([
+        exited,
+        NodeTimersPromises.setTimeout(10_000, undefined, { ref: false }),
+      ]);
+    }
+    await browser?.close().catch(() => {});
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child?.once("exit", resolve));
+      child.kill(gracefulShutdown ? "SIGKILL" : "SIGTERM");
+      await Promise.race([
+        exited,
+        NodeTimersPromises.setTimeout(10_000, undefined, { ref: false }),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    if (gracefulShutdown && !process.exitCode && child?.exitCode !== 0) {
+      console.error("The seeded desktop app did not exit cleanly.");
+      process.exitCode = 1;
+    }
+    if (values.snapshot && !process.exitCode) {
+      const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      try {
+        await NodeSqlite.backup(database, values.snapshot);
+      } finally {
+        database.close();
+      }
+      console.log("Saved a consistent copy of the stopped app's synthetic database.");
+    }
+  } finally {
+    NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   }
-  NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }

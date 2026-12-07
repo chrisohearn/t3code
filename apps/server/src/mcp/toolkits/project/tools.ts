@@ -24,27 +24,33 @@ import {
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
+  EnvironmentId,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
+  OrchestratorMcpThreadImportInput,
+  OrchestratorMcpThreadImportResult,
 } from "@t3tools/contracts";
 import * as FileSystem from "effect/FileSystem";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
+import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
+import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { McpAttachmentInput } from "../attachment/input.ts";
@@ -86,6 +92,44 @@ const ProjectReadTool = Tool.make("t3_project_read", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const repositoryParameters = {
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: ProjectId,
+};
+const repositoryTool = {
+  ...shared,
+  dependencies: [...shared.dependencies, RepositoryEvidence.ProjectRepositoryEvidence],
+  success: Schema.Struct({
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    repository: Schema.Struct({
+      host: Schema.String,
+      owner: Schema.String,
+      name: Schema.String,
+    }),
+    baseRef: Schema.String,
+    commitSha: Schema.NullOr(Schema.String),
+  }),
+};
+const ProjectRepositoryReadTool = Tool.make("t3_project_repository_read", {
+  ...repositoryTool,
+  description: "Inspect a registered project's Git repository and locally resolved base.",
+  parameters: Schema.Struct({
+    ...repositoryParameters,
+    baseRef: Schema.optional(TrimmedNonEmptyString),
+  }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+const ProjectRepositoryFetchTool = Tool.make("t3_project_repository_fetch", {
+  ...repositoryTool,
+  description:
+    "Fetch and resolve a branch or full commit ID from a registered project's Git remote.",
+  parameters: Schema.Struct({
+    ...repositoryParameters,
+    baseRef: TrimmedNonEmptyString,
+  }),
+}).annotate(Tool.Destructive, false);
 const ProjectCreateTool = Tool.make("t3_project_create", {
   ...shared,
   description:
@@ -217,10 +261,33 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadImportTool = Tool.make("t3_thread_import", {
+  ...shared,
+  description:
+    "Create a thread here that continues a conversation handed off from another T3 Code environment. `messages` become its history; `continuationPrompt` starts its first run. A retry with the same `source` returns the same thread.",
+  parameters: OrchestratorMcpThreadImportInput,
+  success: OrchestratorMcpThreadImportResult,
+  dependencies: [
+    ...shared.dependencies,
+    ThreadImportService.ThreadImportService,
+    ProviderRegistry.ProviderRegistry,
+    HandoffImport.HandoffImport,
+    GitVcsDriver.GitVcsDriver,
+    FileSystem.FileSystem,
+  ],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  // A linked environment's handoff calls this; nothing else is offered it.
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  ThreadImportTool,
   ProjectListTool,
   ProjectReadTool,
+  ProjectRepositoryReadTool,
+  ProjectRepositoryFetchTool,
   ProjectCreateTool,
   ProjectUpdateTool,
   ProjectDeleteTool,

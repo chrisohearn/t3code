@@ -4,6 +4,7 @@ import {
   AuthMcpClientAccess,
   type AuthMcpTokenError,
   AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   type AuthAccessTokenResult,
@@ -101,6 +102,7 @@ const PAIRING_LINK_SUBJECT = "one-time-token";
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
   readonly label: string;
+  readonly sourceControlWrite?: boolean;
   readonly access: AuthMcpClientAccess;
   /** Another T3 Code environment's link, whose work here stays within it. */
   readonly peerLink: boolean;
@@ -1703,6 +1705,9 @@ export const make = Effect.gen(function* () {
             sessionId: session.sessionId,
             label: session.label,
             access: session.access,
+            sourceControlWrite: mcpClientScopes(session.access).includes(
+              AuthSourceControlWriteScope,
+            ),
             peerLink: session.peerLink,
           };
           return !session.peerLink
@@ -1728,6 +1733,7 @@ export const make = Effect.gen(function* () {
             access: session.scopes.includes(AuthOrchestrationOperateScope)
               ? (session.runtimeModeCeiling ?? "approval-required")
               : "read-only",
+            sourceControlWrite: session.scopes.includes(AuthSourceControlWriteScope),
             peerLink: session.peerLink === true,
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;

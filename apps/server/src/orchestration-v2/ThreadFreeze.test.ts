@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -52,6 +53,7 @@ const layerTest = ThreadManagementService.layer.pipe(
     ),
   ),
   Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provide(NodeCrypto.layer),
   Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
 );
 

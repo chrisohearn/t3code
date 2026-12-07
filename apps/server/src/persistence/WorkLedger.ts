@@ -13,6 +13,7 @@ import {
   type WorkLedgerUpsertInput,
   type WorkLedgerQueryInput,
   type WorkLedgerQueryResult,
+  type WorkLedgerReadProvenance,
   OrchestratorMcpFailure,
   OrchestrationV2SenderClient,
 } from "@t3tools/contracts";
@@ -170,6 +171,37 @@ const make = Effect.gen(function* () {
       Effect.map((rows) => rows[0]),
       Effect.mapError(storage),
     );
+  const readProvenance = Effect.fn("WorkLedger.readProvenance")(function* (
+    items: ReadonlyArray<WorkLedgerItem>,
+  ) {
+    if (items.length === 0) return new Map<string, WorkLedgerReadProvenance>();
+    const rows = yield* sql<{
+      key: string;
+      frozen: number;
+    }>`SELECT work_key AS key,
+        CASE WHEN approval_json IS NOT NULL OR EXISTS (
+          SELECT 1 FROM work_ledger_history history
+          WHERE history.work_key = work_ledger.work_key
+            AND (json_extract(history.changes_json, '$.approval.before') IS NOT NULL
+              OR json_extract(history.changes_json, '$.approval.after') IS NOT NULL)
+        ) THEN 0 ELSE 1 END AS frozen
+      FROM work_ledger WHERE ${sql.in(
+        "work_key",
+        items.map((item) => item.key),
+      )}`.pipe(Effect.mapError(storage));
+    return new Map(
+      rows.map(({ key, frozen }) => [
+        key,
+        {
+          canonical: frozen !== 1,
+          frozen: frozen === 1,
+          asOf: items.find((item) => item.key === key)!.updatedAt,
+          policy: frozen === 1 ? ("ADR 0020" as const) : null,
+          ledger: frozen === 1 ? ("dot-t3code-mcp" as const) : ("t3code" as const),
+        },
+      ]),
+    );
+  });
   const verifyApproval = Effect.fn("WorkLedger.verifyApproval")(function* (
     source: WorkLedgerApprovalSource,
     row: WorkLedgerItem,
@@ -319,7 +351,11 @@ const make = Effect.gen(function* () {
       Effect.mapError(storage),
     );
     const items = rows.slice(0, limit);
-    return { items, nextCursor: rows.length > limit ? items.at(-1)!.key : null };
+    const provenance = yield* readProvenance(items);
+    return {
+      items: items.map((item) => ({ ...item, provenance: provenance.get(item.key)! })),
+      nextCursor: rows.length > limit ? items.at(-1)!.key : null,
+    };
   });
   return WorkLedger.of({
     forThread: Effect.fn("WorkLedger.forThread")((threadId) =>
@@ -558,8 +594,21 @@ const make = Effect.gen(function* () {
       const now = DateTime.toEpochMillis(nowDate);
       const cutoff = DateTime.formatIso(DateTime.subtract(nowDate, { hours: 24 }));
       const upperBound = DateTime.formatIso(nowDate);
-      const items = yield* Effect.forEach(ledgerRows.slice(0, limit), (item) =>
+      const page = ledgerRows.slice(0, limit);
+      const provenance = yield* readProvenance(page);
+      const items = yield* Effect.forEach(page, (item) =>
         Effect.gen(function* () {
+          const itemProvenance = provenance.get(item.key)!;
+          if (itemProvenance.frozen)
+            return {
+              item,
+              provenance: itemProvenance,
+              latestRunId: null,
+              latestRunStatus: null,
+              pendingRequestCount: 0,
+              resultExcerpt: null,
+              staleWorker: false,
+            };
           const [flips] = yield* sql<{
             count: number;
           }>`SELECT COUNT(*) AS count FROM work_ledger_history
@@ -575,6 +624,7 @@ const make = Effect.gen(function* () {
           if (item.ownerThreadId === null)
             return {
               item,
+              provenance: itemProvenance,
               ...flap,
               latestRunId: null,
               latestRunStatus: null,
@@ -600,6 +650,7 @@ const make = Effect.gen(function* () {
           ORDER BY created_at DESC, message_id DESC LIMIT 1`;
           return {
             item,
+            provenance: itemProvenance,
             ...flap,
             latestRunId: run === undefined ? null : RunId.make(run.run_id),
             latestRunStatus: run?.status ?? null,
