@@ -117,8 +117,19 @@ export const WorkLedgerQueryInput = Schema.Struct({
   limit: pageLimit,
 });
 export type WorkLedgerQueryInput = typeof WorkLedgerQueryInput.Type;
+export const WorkLedgerReadProvenance = Schema.Struct({
+  canonical: Schema.Boolean,
+  frozen: Schema.Boolean,
+  asOf: IsoDateTime,
+  policy: Schema.NullOr(Schema.Literal("ADR 0020")),
+  ledger: Schema.Literals(["t3code", "dot-t3code-mcp"]),
+});
+export type WorkLedgerReadProvenance = typeof WorkLedgerReadProvenance.Type;
+const WorkLedgerQueryItem = WorkLedgerItem.mapFields(
+  Struct.assign({ provenance: WorkLedgerReadProvenance }),
+);
 export const WorkLedgerQueryResult = Schema.Struct({
-  items: Schema.Array(WorkLedgerItem),
+  items: Schema.Array(WorkLedgerQueryItem),
   nextCursor: Schema.NullOr(name),
 });
 export type WorkLedgerQueryResult = typeof WorkLedgerQueryResult.Type;
@@ -158,6 +169,7 @@ export const PortfolioStatusResult = Schema.Struct({
   items: Schema.Array(
     Schema.Struct({
       item: WorkLedgerItem,
+      provenance: WorkLedgerReadProvenance,
       latestRunId: Schema.NullOr(RunId),
       latestRunStatus: Schema.NullOr(Schema.String),
       pendingRequestCount: NonNegativeInt,

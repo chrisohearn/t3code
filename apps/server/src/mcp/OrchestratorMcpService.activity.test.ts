@@ -51,16 +51,16 @@ const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
 
+const codexDriver = ProviderDriverKind.make("codex");
 const environmentId = EnvironmentId.make("environment-mcp-orchestrator-detail");
 const projectId = ProjectId.make("project-mcp-orchestrator-detail");
+const childRunId = RunId.make("run-mcp-child");
 const parentThreadId = ThreadId.make("thread-mcp-orchestrator-parent");
 const childThreadId = ThreadId.make("thread-mcp-orchestrator-child");
 const activeRunId = RunId.make("run-mcp-active");
 const cancelledRunId = RunId.make("run-mcp-cancelled");
-const childRunId = RunId.make("run-mcp-child");
 const taskId = NodeId.make("node-mcp-task-1");
 const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
-const codexDriver = ProviderDriverKind.make("codex");
 
 const customCodexInstanceId = ProviderInstanceId.make("codex-custom-workspace");
 const parentInstanceId = ProviderInstanceId.make("codex");
@@ -132,8 +132,17 @@ function makeRun(input: {
   };
 }
 
-it("readThread preserves caller access errors and prefers activity-run status over a newer cancelled queued run", async () => {
+it("readThread preserves caller access errors and matches shell status and latestRunId", async () => {
   let callerUnavailable = false;
+  let shellState: Pick<
+    OrchestrationV2ThreadShell,
+    "status" | "latestRunId" | "activeRunId" | "activityRunStatus"
+  > = {
+    status: "running",
+    latestRunId: activeRunId,
+    activeRunId,
+    activityRunStatus: "running",
+  };
   let pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"] = [
     {
       taskId: "task-subagent",
@@ -187,6 +196,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
       makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
     ],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -221,6 +231,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
                     ? ({
                         ...projection.thread,
                         visibleItemCount: 0,
+                        ...shellState,
                         pinnedAt: now,
                         blockedOnThreadWait: true,
                         pendingBackgroundTasks,
@@ -255,7 +266,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const result = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(result.thread.status).toBe("running");
-    expect(result.thread.latestRunId).toBe(cancelledRunId);
+    expect(result.thread.latestRunId).toBe(activeRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
     expect(result.thread.pinned).toBe(true);
     expect(result.thread.blockedOnThreadWait).toBe(true);
@@ -285,24 +296,67 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(newestPage.thread.pullRequests?.map((link) => link.number)).toEqual([2, 8, 7, 6, 5]);
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "waiting" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
     });
+    shellState = {
+      status: "waiting",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: "waiting",
+    };
+    const waitingRun = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    expect(waitingRun.thread.status).toBe("waiting");
+    expect(waitingRun.thread.latestRunId).toBe(activeRunId);
+    expect(waitingRun.thread.activeRunId).toBe(activeRunId);
+
+    Object.assign(projection, {
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "completed" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
+    });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const awaiting = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(awaiting.thread.status).toBe("waiting");
+    expect(awaiting.thread.latestRunId).toBe(activeRunId);
 
     Object.assign(projection, {
       runs: [makeRun({ id: activeRunId, ordinal: 1, status: "failed" })],
     });
+    shellState = {
+      status: "failed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const failed = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(failed.thread.status).toBe("failed");
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" })],
     });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     // An unawaited command (a dev server) does not hold the thread once its turn ends.
     pendingBackgroundTasks = [{ taskId: "dev-server", kind: "command" }];
-    const released = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    const released = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      runLimit: 1,
+    });
     expect(released.thread.status).toBe("completed");
+    expect(released.thread.latestRunId).toBe(activeRunId);
 
     callerUnavailable = true;
     const denied = yield* service
@@ -331,6 +385,7 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
     }),
     runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -451,6 +506,19 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
         });
       }
     }
+    for (const [maxCharsPerItem, expected] of [
+      [1, { text: "😀", textTruncated: true, nextTextOffset: 3 }],
+      [5, { text: "😀bc", textTruncated: false, nextTextOffset: null }],
+    ] as const) {
+      const midPair = yield* service.readThread(makeScope(), {
+        threadId: parentThreadId,
+        view: "activity",
+        itemId,
+        textOffset: 2,
+        maxCharsPerItem,
+      });
+      expect(midPair.items[0]).toMatchObject(expected);
+    }
     const first = yield* service.readThread(makeScope(), {
       threadId: parentThreadId,
       view: "activity",
@@ -462,6 +530,10 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
     });
     expect(first.items).toHaveLength(10);
     expect(first).toMatchObject({ nextPosition: 9, hasMore: true });
+    const { items: _firstItems, ...firstEnvelope } = first;
+    const firstHint = JSON.stringify(firstEnvelope);
+    expect(firstHint).toContain("maxCharsPerItem");
+    expect(firstHint).toContain("textOffset");
 
     const webhookTool = yield* service.readThread(makeScope(), {
       threadId: parentThreadId,
@@ -494,6 +566,7 @@ it("readThread does not attribute the /compact T3 Code sends before a stale send
       makeRun({ id: sendRunId, ordinal: 2, status: "completed" }),
     ],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [
@@ -616,6 +689,7 @@ it("readThread returns the newest items that fit the response budget", async () 
     }),
     runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -763,6 +837,7 @@ it("readThread keeps an activity page within an MCP client's output limit and pa
     }),
     runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -892,6 +967,7 @@ it("readThread shows who answered a question dialog", async () => {
     }),
     runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -997,6 +1073,7 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
     }),
     runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -1051,6 +1128,7 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
       }),
     ],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -1128,6 +1206,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
       return parentRuns;
     },
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -1148,23 +1227,27 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
       },
       runs: [],
       visibleTurnItems: [
-        {
-          position: 0,
-          visibility: "inherited",
-          sourceThreadId: threadId,
-          sourceItemId: "item-1",
-          item: {
-            id: "item-1",
-            type: "assistant_message",
-            messageId: "assistant-1",
-            status: "completed",
-            title: null,
-            text: "Foreign thread said hello",
-            createdAt: now,
-            updatedAt: now,
-          },
+        { inputIntent: "turn_start", postOnly: true },
+        { inputIntent: "post" },
+        { inputIntent: "turn_start" },
+      ].map((encoding, position) => ({
+        position,
+        visibility: "inherited",
+        sourceThreadId: threadId,
+        sourceItemId: `item-${position}`,
+        item: {
+          ...encoding,
+          id: `item-${position}`,
+          type: "user_message",
+          messageId: `message-${position}`,
+          status: "completed",
+          title: null,
+          text: `Foreign message ${position}`,
+          createdAt: now,
+          updatedAt: now,
         },
-      ],
+      })),
+      attempts: [],
       providerTurns: [],
       runtimeRequests: [],
       messages: [],
@@ -1194,7 +1277,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
           getTimelinePage: (threadId) =>
             Effect.succeed({
               items: foreignProjection(threadId).visibleTurnItems,
-              totalItems: 1,
+              totalItems: foreignProjection(threadId).visibleTurnItems.length,
               hasMore: false,
               hasEarlier: false,
             }),
@@ -1252,7 +1335,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
     const foreign = yield* service.readThread(makeScope(), { threadId: foreignThreadId });
     expect(foreign.thread.threadId).toBe(foreignThreadId);
     expect(foreign.thread.projectId).toBe(foreignProjectId);
-    expect(foreign.items.map((item) => item.text)).toEqual(["Foreign thread said hello"]);
+    expect(foreign.items.map((item) => item.postOnly)).toEqual([true, true, undefined]);
 
     const posted = yield* service.postToThread(makeScope(), {
       threadId: foreignThreadId,
@@ -1265,6 +1348,7 @@ it("readThread, postToThread and sendToThread reach threads in other projects", 
       clientRequestId: "post-1",
     });
     expect(retried).toEqual(posted);
+    expect(posted.postOnly).toBe(true);
     expect(posts[0]).toMatchObject({
       type: "message.dispatch",
       postOnly: true,
@@ -1393,6 +1477,7 @@ it("requestSecret saves a pasted value to a file without opening a card", async 
     }),
     runs: [{ ...makeRun({ id: activeRunId, ordinal: 1, status: "running" }), rootNodeId: taskId }],
     visibleTurnItems: [],
+    attempts: [],
     providerTurns: [],
     runtimeRequests: [],
     messages: [],
@@ -1520,6 +1605,7 @@ it("requestSecret returns the unsaved note for a declined, cancelled or timed-ou
           card === undefined
             ? []
             : [{ type: "secret_request", id: card.turnItemId, secretStatus: outcome }],
+        attempts: [],
         providerTurns: [],
         runtimeRequests: [],
         messages: [],
@@ -1616,6 +1702,7 @@ it("requestSecret cancels its card when a steering restart supersedes the reques
         card === undefined
           ? []
           : [{ type: "secret_request", id: card.turnItemId, secretStatus: "pending" }],
+      attempts: [],
       providerTurns: [],
       runtimeRequests: [],
       messages: [],
@@ -1686,6 +1773,7 @@ it("requestSecret closes its card when the call is aborted while the card is bei
       ],
       visibleTurnItems: [],
       turnItems: [],
+      attempts: [],
       providerTurns: [],
       runtimeRequests: [],
       messages: [],

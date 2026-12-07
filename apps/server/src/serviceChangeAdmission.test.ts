@@ -60,7 +60,19 @@ it.effect("drains admitted commands before refusing work behind the snapshot fen
     );
     const fiber = yield* admitted.pipe(Effect.forkScoped({ startImmediately: true }));
     yield* Deferred.await(entered);
-    assert.equal(NodeFS.readdirSync(active).length, 1);
+    const tokens = NodeFS.readdirSync(active);
+    assert.equal(tokens.length, 1);
+    const token = JSON.parse(NodeFS.readFileSync(NodePath.join(active, tokens[0]!), "utf8"));
+    assert.deepStrictEqual(
+      token,
+      processIncarnation === undefined
+        ? { pid: process.pid }
+        : {
+            pid: process.pid,
+            bootId: processIncarnation.ownerBootId,
+            startTicks: processIncarnation.ownerStartTicks,
+          },
+    );
 
     NodeFS.writeFileSync(
       fence,

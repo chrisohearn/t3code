@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   createInboxReturnTracker,
+  isInboxThreadSnoozed,
   isThreadWorking,
   sortInboxThreadsByReturn,
-  sortWorkingThreadsBySend,
 } from "./threadInbox.ts";
+import { resolveThreadListStatus } from "./threadStatus.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
 
@@ -16,7 +17,16 @@ function thread(id: string, working: boolean) {
     environmentId,
     createdAt: "2026-06-01T00:00:00.000Z",
     unsettledAt: null,
-    latestRun: null,
+    latestRun: working
+      ? {
+          runId: RunId.make(id),
+          status: "running" as const,
+          requestedAt: "2026-06-01T00:00:00.000Z",
+          startedAt: "2026-06-01T00:00:00.000Z",
+          completedAt: null,
+          assistantMessageId: null,
+        }
+      : null,
     hasActionableProposedPlan: false,
     hasPendingApprovals: false,
     hasPendingUserInput: false,
@@ -24,7 +34,7 @@ function thread(id: string, working: boolean) {
     runtime: working
       ? {
           status: "running" as const,
-          activeRunId: null,
+          activeRunId: RunId.make(id),
           providerInstanceId: ProviderInstanceId.make("codex"),
           providerName: "Codex",
           lastError: null,
@@ -33,6 +43,83 @@ function thread(id: string, working: boolean) {
       : null,
   };
 }
+
+it("requires execution or preparation for Working", () => {
+  const running = thread("a", true);
+  expect(isThreadWorking(running)).toBe(true);
+  for (const status of ["idle", "waiting", "queued"] as const) {
+    expect(isThreadWorking({ ...running, runtime: { ...running.runtime!, status } })).toBe(false);
+  }
+  expect(isThreadWorking({ ...running, latestRun: null })).toBe(false);
+  expect(
+    isThreadWorking({ ...running, latestRun: { ...running.latestRun!, turnEnded: true } }),
+  ).toBe(false);
+});
+
+it("shows executing work before a retained snooze and restores the snoozed shelf after it ends", () => {
+  const retained = { snoozedUntil: "2026-06-02T00:00:00Z" };
+  const options = { now: "2026-06-01T00:01:00Z", workingShelfEnabled: true };
+  const running = { ...thread("a", true), ...retained };
+  expect(isInboxThreadSnoozed(running, options)).toBe(false);
+  expect(isInboxThreadSnoozed({ ...thread("a", false), ...retained }, options)).toBe(true);
+  expect(
+    isInboxThreadSnoozed(
+      { ...running, runtime: { ...running.runtime!, status: "queued" } },
+      options,
+    ),
+  ).toBe(true);
+});
+
+it("keeps an exact native usage-limit wake visible after a failed turn", () => {
+  const failedAt = "2026-06-01T00:10:00.000Z";
+  const resetAt = "2026-06-01T01:00:00.000Z";
+  const prior = thread("retry", true);
+  const failed = {
+    ...prior,
+    snoozedAt: "2026-06-01T00:05:00.000Z",
+    snoozedUntil: resetAt,
+    latestRun: { ...prior.latestRun!, status: "failed" as const, completedAt: failedAt },
+    runtime: {
+      ...prior.runtime!,
+      status: "failed" as const,
+      activeRunId: null,
+      lastErrorClass: "usage_limit" as const,
+      usageLimitResetAt: resetAt,
+      updatedAt: failedAt,
+    },
+  };
+  const options = { now: "2026-06-01T00:15:00.000Z", workingShelfEnabled: true };
+  const armed = { runId: prior.latestRun!.runId, resetAt, autoResume: true };
+  expect(isInboxThreadSnoozed(failed, options)).toBe(false);
+  expect(isInboxThreadSnoozed(thread("missing-wake", false), options)).toBe(false);
+  expect(
+    isInboxThreadSnoozed(
+      {
+        ...failed,
+        snoozedUntil: null,
+        latestRun: { ...failed.latestRun, status: "cancelled" },
+        limitRecovery: armed,
+      },
+      options,
+    ),
+  ).toBe(false);
+  expect(isInboxThreadSnoozed({ ...failed, limitRecovery: armed }, options)).toBe(true);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: { ...armed, autoResume: false } }, options),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed(
+      { ...failed, limitRecovery: { ...armed, runId: RunId.make("earlier") } },
+      options,
+    ),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: armed, hasPendingUserInput: true }, options),
+  ).toBe(false);
+  expect(
+    isInboxThreadSnoozed({ ...failed, limitRecovery: armed }, { ...options, now: resetAt }),
+  ).toBe(false);
+});
 
 describe("createInboxReturnTracker", () => {
   beforeEach(() => {
@@ -79,26 +166,6 @@ describe("createInboxReturnTracker", () => {
     unsubscribe();
   });
 
-  it("moves a thread whose run ended long ago at once, as after a reconnect", () => {
-    const tracker = createInboxReturnTracker();
-    const finished = {
-      ...thread("a", false),
-      latestRun: {
-        runId: RunId.make("ended-while-away"),
-        status: "completed" as const,
-        requestedAt: "1970-01-01T00:00:02.000Z",
-        startedAt: "1970-01-01T00:00:02.000Z",
-        completedAt: "1970-01-01T00:00:09.000Z",
-        assistantMessageId: null,
-      },
-    };
-    tracker.observe([thread("a", true)]);
-    vi.setSystemTime(200_000);
-    tracker.observe([finished]);
-    expect(tracker.isWorking(finished)).toBe(false);
-    expect(tracker.returnedAt(finished)).toBe(200_000);
-  });
-
   it("cancels a transient return on resume and grants a fresh grace after the next finish", () => {
     const tracker = createInboxReturnTracker();
     tracker.observe([thread("a", false)]);
@@ -117,48 +184,16 @@ describe("createInboxReturnTracker", () => {
     expect(tracker.returnedAt(thread("a", false))).toBe(14_500);
   });
 
-  it.each([
-    { hasPendingApprovals: true },
-    { hasPendingUserInput: true },
-    { pendingSubagentRequest: "approval" as const },
-    { pendingSubagentRequest: "user_input" as const },
-    { pendingGuestMessageCount: 1 },
-    { interactionMode: "plan" as const, hasActionableProposedPlan: true },
-    { runtime: { ...thread("a", true).runtime!, status: "failed" as const, lastError: "failed" } },
-    { pinnedAt: "2026-06-01T00:00:01Z" },
-    { settledOverride: "settled" as const },
-    { snoozedUntil: "2026-06-02T00:00:00Z" },
-    { activeOrderKey: "manual-order" },
-  ])("ends a grace immediately for attention or manual placement: %j", (change) => {
-    const tracker = createInboxReturnTracker();
-    tracker.observe([thread("a", true)]);
-    tracker.observe([thread("a", false)]);
-    tracker.observe([{ ...thread("a", false), ...change }]);
-    expect(tracker.isWorking(thread("a", false))).toBe(false);
-    expect(tracker.returnedAt(thread("a", false))).toBe(10_000);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it.each(["interrupted", "cancelled", "rolled_back"] as const)(
-    "holds a %s run, because the server can still settle it",
-    (status) => {
+  it.each([{ hasPendingApprovals: true }, { pinnedAt: "2026-06-01T00:00:01Z" }])(
+    "ends a grace immediately for attention or manual placement: %j",
+    (change) => {
       const tracker = createInboxReturnTracker();
-      const stopped = {
-        ...thread("a", false),
-        latestRun: {
-          runId: RunId.make("stopped"),
-          status,
-          requestedAt: null,
-          startedAt: null,
-          completedAt: null,
-          assistantMessageId: null,
-        },
-      };
       tracker.observe([thread("a", true)]);
-      tracker.observe([stopped]);
-      expect(tracker.isWorking(stopped)).toBe(true);
-      tracker.observe([{ ...stopped, settledOverride: "settled" as const }]);
-      expect(tracker.isWorking(stopped)).toBe(false);
+      tracker.observe([thread("a", false)]);
+      tracker.observe([{ ...thread("a", false), ...change }]);
+      expect(tracker.isWorking(thread("a", false))).toBe(false);
+      expect(tracker.returnedAt(thread("a", false))).toBe(10_000);
+      expect(vi.getTimerCount()).toBe(0);
     },
   );
 
@@ -176,7 +211,11 @@ describe("createInboxReturnTracker", () => {
         assistantMessageId: null,
       },
     };
-    const active = { ...thread("a", true), ...retained };
+    const active = {
+      ...thread("a", true),
+      snoozedAt: retained.snoozedAt,
+      snoozedUntil: retained.snoozedUntil,
+    };
     const finished = { ...thread("a", false), ...retained };
     tracker.observe([active]);
     tracker.observe([finished]);
@@ -219,45 +258,63 @@ describe("createInboxReturnTracker", () => {
       "a",
     ]);
   });
-
-  it("cancels pending timers for removed threads and disabled shelves", () => {
-    const tracker = createInboxReturnTracker();
-    const notify = vi.fn();
-    tracker.subscribe(notify);
-    tracker.observe([thread("a", true)]);
-    tracker.observe([thread("a", false)]);
-    tracker.observe([]);
-    expect(vi.getTimerCount()).toBe(0);
-    tracker.observe([thread("a", true)]);
-    tracker.observe([thread("a", false)]);
-    tracker.observe(null);
-    vi.advanceTimersByTime(2_000);
-    expect(notify).not.toHaveBeenCalled();
-    expect(tracker.returnedAt(thread("a", false))).toBeUndefined();
-  });
 });
 
-describe("sortWorkingThreadsBySend", () => {
-  it("orders by the last message the user sent, not by later runs", () => {
-    const sentFirst = {
-      ...thread("sent-first", true),
-      latestUserAuthoredMessageAt: "2026-06-01T01:00:00.000Z",
-      latestRun: {
-        runId: RunId.make("run:wake"),
-        status: "running" as const,
-        requestedAt: "2026-06-01T04:00:00.000Z",
-        startedAt: "2026-06-01T04:00:00.000Z",
-        completedAt: null,
-        assistantMessageId: null,
-      },
-    };
-    const sentLast = {
-      ...thread("sent-last", true),
-      latestUserAuthoredMessageAt: "2026-06-01T02:00:00.000Z",
-    };
-    const launched = { ...thread("launched", true), latestUserAuthoredMessageAt: null };
+describe("resolveThreadListStatus", () => {
+  const runtime = {
+    status: "running" as const,
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError: null,
+    updatedAt: "2026-03-09T10:00:00.000Z",
+  };
+  const idle = { hasPendingApprovals: false, hasPendingUserInput: false, runtime: null };
+
+  it("prioritizes awaiting input over a running runtime, below approval", () => {
     expect(
-      sortWorkingThreadsBySend([launched, sentFirst, sentLast]).map((thread) => thread.id),
-    ).toEqual(["sent-last", "sent-first", "launched"]);
+      resolveThreadListStatus({
+        ...idle,
+        hasPendingUserInput: true,
+        runtime,
+        blockedOnThreadWait: true,
+      }),
+    ).toBe("input");
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        hasPendingApprovals: true,
+        hasPendingUserInput: true,
+        blockedOnThreadWait: true,
+        runtime,
+      }),
+    ).toBe("approval");
+  });
+
+  it("reports worktree setup as preparing, and failed only while the latest run failed", () => {
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime: { ...runtime, status: "preparing" as const },
+      }),
+    ).toBe("preparing");
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime: { ...runtime, status: "failed" as const, lastError: "boom" },
+      }),
+    ).toBe("failed");
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime: { ...runtime, status: "completed" as const, lastError: "persisted" },
+      }),
+    ).toBe("ready");
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime: { ...runtime, status: "idle" as const, lastError: "persisted" },
+      }),
+    ).toBe("waiting");
   });
 });

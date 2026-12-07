@@ -72,13 +72,11 @@ export function withRememberedModelOptions<
   if (stored === undefined) {
     return selection;
   }
-  // Memory never holds Ultracode, so a selection keeps its own.
-  const remembered = [
-    ...stored,
-    ...(selection.options ?? []).filter(
-      (option) => option.id === "ultracode" && option.value === true,
-    ),
-  ];
+  const ultracode = selection.options?.find((option) => option.id === "ultracode");
+  const remembered =
+    ultracode === undefined
+      ? stored
+      : [...stored.filter((option) => option.id !== "ultracode"), ultracode];
   if (JSON.stringify(remembered) === JSON.stringify(selection.options ?? [])) {
     return selection;
   }

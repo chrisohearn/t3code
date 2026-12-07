@@ -20,6 +20,12 @@ UPSTREAM_TRACK=${UPSTREAM_TRACK:-stable}
 SOURCE=${T3_FORK_SOURCE:-$HOME/.t3/sources/t3code-ownership-personal-fork-20261110}
 WORKTREES=${T3_FORK_WORKTREES:-$HOME/.t3/worktrees/t3code-ownership-personal-fork-20261110}
 LIVE_DB=${T3_LIVE_DB:-$HOME/.t3/userdata/statev2.sqlite}
+arch=${T3_FORK_ARCH:-x64}
+case "$arch" in
+  x64|arm64) ;;
+  *) echo "unsupported fork release architecture: $arch" >&2; exit 2 ;;
+esac
+export T3_FORK_ARCH="$arch"
 dry_run=${1:-}
 
 for tool in git gh docker python3 curl flock; do
@@ -89,7 +95,7 @@ if [[ -n "$skip_reason" ]]; then
     | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-preview\\.[0-9]{8}\\.[0-9]+$"))
     | . as $release
     | select(any(.assets[]; .name == "SHA256SUMS"))
-    | select(any(.assets[]; .name == ("t3-" + ($release.tag_name | ltrimstr("v")) + "-linux-x64.tar.gz")))
+    | select(any(.assets[]; .name == ("t3-" + ($release.tag_name | ltrimstr("v")) + "-linux-'"$arch"'.tar.gz")))
     | .tag_name' | sort -V | tail -1)
   if [[ -n "$latest_tag" ]]; then
     git -C "$SOURCE" fetch -q origin "refs/tags/$latest_tag:refs/tags/$latest_tag"
@@ -248,13 +254,77 @@ PY
   git commit -q -am "chore(server): re-measure the agent context budget after the upstream merge"
 fi
 
-vp fmt --check >"$logs/fmt.log" 2>&1 || fail "format check" fmt.log
-vp lint --report-unused-disable-directives >"$logs/lint.log" 2>&1 || fail "lint" lint.log
-vp run typecheck >"$logs/typecheck.log" 2>&1 || fail "typecheck" typecheck.log
+# local-ci-receipt begin
+local_ci_receipt_matches() {
+  python3 -I - "$1" "$2" "$3" "$4" <<'PY'
+import json, subprocess, sys
+path, expected_tree, expected_workflow, repo = sys.argv[1:]
+try:
+    receipt = json.load(open(path))
+    required = (
+        "changes", "setup", "lint", "desktop_launch", "typecheck", "build",
+        "test", "test_web", "test_server", "release_smoke", "check",
+    )
+    if receipt.get("verdict") != "PASS" or receipt.get("merge_clean") is not True:
+        raise ValueError("receipt is not a clean PASS")
+    if receipt.get("merge_tree") != expected_tree or receipt.get("workflow_blob") != expected_workflow:
+        raise ValueError("tree or workflow identity differs")
+    if receipt.get("worktree_removed") is not True:
+        raise ValueError("receipt worktree cleanup is incomplete")
+    if any((receipt.get("jobs", {}).get(job) or {}).get("status") != "PASS" for job in required):
+        raise ValueError("a required workflow job is missing or not PASS")
+    synthetic = receipt["local_synthetic_commit"]
+    tree = subprocess.check_output(["git", "-C", repo, "rev-parse", f"{synthetic}^{{tree}}"], text=True).strip()
+    if tree != expected_tree:
+        raise ValueError("synthetic commit tree differs")
+    for key in ("base", "head"):
+        subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", receipt[key], "HEAD"], check=True)
+except (KeyError, OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError):
+    sys.exit(1)
+PY
+}
 
-# Do not publish a failing candidate, even when the same test fails on the base.
-(cd apps/server && vp test run --maxWorkers=50% --reporter=json --outputFile="$logs/server-tests.json") \
-  >"$logs/server-tests.log" 2>&1 || fail "server tests" server-tests.log
+find_local_ci_receipt() {
+  local expected_tree workflow root path digest pinned candidates
+  expected_tree=$(git rev-parse 'HEAD^{tree}')
+  workflow=$(git rev-parse 'HEAD:.github/workflows/ci.yml')
+  root=${T3_UPSTREAM_SYNC_RECEIPT_ROOT:-$HOME/Documents/Codex}
+  pinned=${T3_UPSTREAM_SYNC_CI_RECEIPT:-}
+  if [[ -n "$pinned" ]]; then
+    candidates=$(printf '%s\n' "$pinned")
+  elif [[ -d "$root" ]]; then
+    candidates=$(find "$root" -maxdepth 6 -type f -name results.json -path '*t3code-localci-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | cut -d' ' -f2-)
+  else
+    return 1
+  fi
+  while IFS= read -r path; do
+    [[ -n "$path" && -f "$path" ]] || continue
+    local_ci_receipt_matches "$path" "$expected_tree" "$workflow" "$(git rev-parse --show-toplevel)" || continue
+    digest=$(sha256sum "$path" | cut -d' ' -f1)
+    if [[ -n "${T3_UPSTREAM_SYNC_CI_RECEIPT_SHA256:-}" && "$digest" != "$T3_UPSTREAM_SYNC_CI_RECEIPT_SHA256" ]]; then
+      continue
+    fi
+    printf '%s\t%s\n' "$path" "$digest"
+    return 0
+  done <<<"$candidates"
+  return 1
+}
+# local-ci-receipt end
+
+local_ci_receipt=""
+local_ci_receipt=$(find_local_ci_receipt || true)
+if [[ -n "$local_ci_receipt" ]]; then
+  IFS=$'\t' read -r receipt_path receipt_sha <<<"$local_ci_receipt"
+  log "reusing complete local CI receipt for exact tree $(git rev-parse --short 'HEAD^{tree}') and workflow $(git rev-parse --short HEAD:.github/workflows/ci.yml): $receipt_path (sha256 $receipt_sha); this is not hosted CI"
+else
+  vp fmt --check >"$logs/fmt.log" 2>&1 || fail "format check" fmt.log
+  vp lint --report-unused-disable-directives >"$logs/lint.log" 2>&1 || fail "lint" lint.log
+  vp run typecheck >"$logs/typecheck.log" 2>&1 || fail "typecheck" typecheck.log
+
+  # Do not publish a failing candidate, even when the same test fails on the base.
+  (cd apps/server && vp test run --maxWorkers=50% --reporter=json --outputFile="$logs/server-tests.json") \
+    >"$logs/server-tests.log" 2>&1 || fail "server tests" server-tests.log
+fi
 
 day=$(date -u +%Y%m%d)
 # Match upstream's nightly train: the checked-in stable package previews the next patch.
@@ -277,7 +347,7 @@ artifacts=$(scripts/fork/build-release.sh "$version" 2>"$logs/build.log" | tail 
 
 # The exact check the launcher runs before switching builds, read-only, on the live database.
 tmp_cli=$(mktemp -d -p "$logs")
-tar -xzf "$artifacts/t3-$version-linux-x64.tar.gz" -C "$tmp_cli"
+tar -xzf "$artifacts/t3-$version-linux-$arch.tar.gz" -C "$tmp_cli"
 cli=$(find "$tmp_cli" -type f -name t3 -perm -u+x | head -1)
 # One status from the preflight's JSON line (the log also holds stderr): `.` or `codexShadowHomes`.
 preflight_status() {

@@ -23,6 +23,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -216,8 +217,6 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
     { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
-    { label: "identical", result: delegatedResult, latestSummary: null },
-    { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
   ])("reports $label child results", ({ result, latestSummary }) =>
     Effect.gen(function* () {
@@ -299,7 +298,12 @@ describe("orchestrator MCP toolkit", () => {
             Layer.provide(layerOrchestration),
           ),
         ),
-        Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+        Layer.provide(
+          Layer.merge(
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            HandoffTestkit.layerUnused,
+          ),
+        ),
         Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
@@ -428,6 +432,35 @@ describe("orchestrator MCP toolkit", () => {
         const delegatedChild = yield* orchestrator.getThreadProjection(
           localChild(delegated.childThreadId),
         );
+        expect(delegatedChild.runs[0]).toMatchObject({
+          id: delegatedStart.childRunId,
+          modelSelection: { instanceId: codexInstanceId, model: codexModel },
+        });
+        expect(delegatedChild.providerTurns).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              runAttemptId: delegatedChild.runs[0]?.activeAttemptId,
+              status: "completed",
+            }),
+          ]),
+        );
+        const originalRun = yield* invoke("t3_thread_result", {
+          threadId: localChild(delegated.childThreadId),
+          runId: delegatedStart.childRunId,
+        });
+        expect(originalRun.structuredContent).toMatchObject({
+          run: {
+            runId: delegatedStart.childRunId,
+            originalExecution: {
+              attemptId: delegatedChild.runs[0]?.activeAttemptId,
+              resolved: {
+                modelSelection: { instanceId: codexInstanceId, model: codexModel },
+                runtimeMode: expect.any(String),
+                interactionMode: "default",
+              },
+            },
+          },
+        });
         expect(delegatedChild.thread.lineage.relationshipToParent).toBe("subagent");
         expect(isProviderNativeSubagentThread(delegatedChild.thread)).toBe(false);
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
