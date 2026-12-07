@@ -10,6 +10,7 @@ import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
+import { TERMINAL_OUTPUT_TAIL_CHARS } from "@t3tools/shared/terminalOutput";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import {
   acpChangedPathsOfToolCall,
@@ -663,27 +664,30 @@ const TOOL_CALL_CONTENT_MAX_CHARS = 8_000;
 const TOOL_CALL_CONTENT_TRUNCATION_MARKER = "[Earlier output truncated]\n\n";
 
 /** The tail to keep, or undefined when the text fits or an adapter already bounded it. */
-function retainedToolCallOutputTail(text: string): string | undefined {
+function retainedToolCallOutputTail(
+  text: string,
+  maxChars = TOOL_CALL_CONTENT_MAX_CHARS,
+): string | undefined {
   if (
-    text.length <= TOOL_CALL_CONTENT_MAX_CHARS ||
+    text.length <= maxChars ||
     (text.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER) &&
-      text.length <= TOOL_CALL_CONTENT_MAX_CHARS + TOOL_CALL_CONTENT_TRUNCATION_MARKER.length)
+      text.length <= maxChars + TOOL_CALL_CONTENT_TRUNCATION_MARKER.length)
   ) {
     return undefined;
   }
   // A tail starting inside a surrogate pair is invalid Unicode.
-  return text.slice(-TOOL_CALL_CONTENT_MAX_CHARS).replace(/^[\uDC00-\uDFFF]/u, "");
+  return text.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/u, "");
 }
 
-function boundToolCallOutputText(text: string): string {
-  const tail = retainedToolCallOutputTail(text);
+function boundToolCallOutputText(text: string, maxChars?: number): string {
+  const tail = retainedToolCallOutputTail(text, maxChars);
   return tail === undefined ? text : `${TOOL_CALL_CONTENT_TRUNCATION_MARKER}${tail}`;
 }
 
 const RAW_OUTPUT_TEXT_FIELDS = ["content", "stdout", "stderr", "output"] as const;
 
 // rawOutput can duplicate cumulative output and bypass content limits.
-function boundToolCallRawOutput(rawOutput: unknown): unknown {
+function boundToolCallRawOutput(rawOutput: unknown, commandComplete: boolean): unknown {
   if (!isRecord(rawOutput)) {
     return rawOutput;
   }
@@ -691,8 +695,15 @@ function boundToolCallRawOutput(rawOutput: unknown): unknown {
   const bounded: Record<string, unknown> = { ...rawOutput };
   for (const field of RAW_OUTPUT_TEXT_FIELDS) {
     const value = rawOutput[field];
-    if (typeof value === "string" && value.length > TOOL_CALL_CONTENT_MAX_CHARS) {
-      bounded[field] = boundToolCallOutputText(value);
+    // A completed execute result is read on demand by the command-output panel.
+    // Keep its text within that panel's existing window. Progress and other
+    // result fields still use the smaller cumulative tool-call budget.
+    const maxChars =
+      commandComplete && field === "output"
+        ? TERMINAL_OUTPUT_TAIL_CHARS
+        : TOOL_CALL_CONTENT_MAX_CHARS;
+    if (typeof value === "string" && value.length > maxChars) {
+      bounded[field] = boundToolCallOutputText(value, maxChars);
       changed = true;
     }
   }
@@ -899,7 +910,10 @@ function makeToolCallState(
     data.meta = input._meta;
   }
   if (input.rawOutput !== undefined) {
-    data.rawOutput = boundToolCallRawOutput(input.rawOutput);
+    data.rawOutput = boundToolCallRawOutput(
+      input.rawOutput,
+      kind === "execute" && (input.status === "completed" || input.status === "failed"),
+    );
   }
   if (input.content != null) {
     data.content = sanitizeAcpToolCallContent(extractedContent.content ?? input.content);
