@@ -716,28 +716,25 @@ EOF
       '{pid:($pid|tonumber),bootId:$bootId,startTicks:$startTicks}'
   }
   write_admission_token "$(bound_admission_token "$fence_owner_pid" "$fence_owner_boot_id" "$fence_owner_start_ticks")"
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 1 && -f "$admission_token" ]] || \
+  [[ "$(snapshot_admission_active_count)" == 1 && -f "$admission_token" ]] || \
     fail 'a token bound to a live process incarnation was not counted active'
   write_admission_token "$(bound_admission_token "$fence_owner_pid" "$fence_owner_boot_id" 0)"
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+  [[ "$(snapshot_admission_active_count)" == 0 && ! -e "$admission_token" ]] || \
     fail 'a token whose PID was reused kept the snapshot drain blocked'
   write_admission_token "$(bound_admission_token "$fence_owner_pid" 00000000-0000-0000-0000-000000000000 "$fence_owner_start_ticks")"
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+  [[ "$(snapshot_admission_active_count)" == 0 && ! -e "$admission_token" ]] || \
     fail 'a token from a previous boot kept the snapshot drain blocked'
   write_admission_token "{\"pid\":$admission_listener}"
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 1 && -f "$admission_token" ]] || \
+  [[ "$(snapshot_admission_active_count)" == 1 && -f "$admission_token" ]] || \
     fail 'a pid-only token held by the verified listener was not counted active'
   write_admission_token "{\"pid\":$fence_owner_pid}"
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
-    fail 'a pid-only token for a reused PID kept the snapshot drain blocked'
-  write_admission_token "{\"pid\":$fence_owner_pid}"
-  [[ "$(snapshot_admission_active_count 0)" == 1 && -f "$admission_token" ]] || \
-    fail 'a live pid-only token was dropped without a verified listener'
+  [[ "$(snapshot_admission_active_count)" == 1 && -f "$admission_token" ]] || \
+    fail 'a live legacy token was dropped because it did not belong to the captured listener'
   write_admission_token '{"pid":2000000000}'
-  [[ "$(snapshot_admission_active_count "$admission_listener")" == 0 && ! -e "$admission_token" ]] || \
+  [[ "$(snapshot_admission_active_count)" == 0 && ! -e "$admission_token" ]] || \
     fail 'a pid-only token for an exited process was not cleaned up'
   write_admission_token "{\"pid\":$fence_owner_pid,\"bootId\":\"$fence_owner_boot_id\"}"
-  if snapshot_admission_active_count "$admission_listener" >/dev/null; then
+  if snapshot_admission_active_count >/dev/null; then
     fail 'a partially bound admission token was accepted'
   fi
   rm -f -- "$admission_token"
