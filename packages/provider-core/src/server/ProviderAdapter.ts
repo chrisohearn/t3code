@@ -573,6 +573,18 @@ export const ProviderAdapterV2Error = Schema.Union([
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
+/**
+ * Fork-only: ties a session's provider process to one run. Only a cold session takes one, and it
+ * serves that run alone.
+ */
+export interface ProviderAdapterV2LaunchBinding {
+  readonly runId: RunId;
+  /** Added to the provider process's environment at every spawn of this session. */
+  readonly environment: Readonly<Record<string, string>>;
+  /** Checked before every spawn and every prompt: null lets it proceed, else why it may not. */
+  readonly verify: Effect.Effect<string | null>;
+}
+
 export interface ProviderAdapterV2OpenSessionInput {
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
@@ -583,6 +595,7 @@ export interface ProviderAdapterV2OpenSessionInput {
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
+  readonly launchBinding?: ProviderAdapterV2LaunchBinding;
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {

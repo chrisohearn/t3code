@@ -82,6 +82,7 @@ import {
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DispatchReservation from "./DispatchReservation.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -444,6 +445,7 @@ export const layer: Layer.Layer<
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const dispatchReservationFile = yield* DispatchReservation.DispatchReservationFile;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
@@ -1259,6 +1261,62 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
+      // Fork-only: a run accepted under a dispatch reservation starts only while that reservation
+      // is still its own, and only in a cold process that carries its identity.
+      let launchBinding: ProviderAdapter.ProviderAdapterV2LaunchBinding | undefined;
+      if (run.dispatchReservation !== undefined) {
+        const reservationPath = dispatchReservationFile;
+        const decision = DispatchReservation.decideStart({
+          pin: run.dispatchReservation,
+          reservation:
+            reservationPath === undefined
+              ? { kind: "absent" }
+              : DispatchReservation.readReservation(reservationPath),
+          threadId: projection.thread.id,
+          driver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+          sessionLive: yield* providerSessions.isLive(providerSessionId),
+          now: DateTime.toEpochMillis(yield* DateTime.now),
+        });
+        const claimed =
+          decision.kind !== "bind" || reservationPath === undefined
+            ? decision
+            : DispatchReservation.claim(reservationPath, {
+                occurrence: decision.occurrence,
+                threadId: projection.thread.id,
+                runId: run.id,
+                boundAt: DateTime.formatIso(yield* DateTime.now),
+              });
+        if (claimed.kind === "refuse") {
+          yield* settleStartFailure({
+            signal: "dispatch-reservation-refused",
+            title: "Dispatch reservation refused this run",
+            error: new Error(claimed.reason),
+            message: `This run was not started: ${claimed.reason}.`,
+          });
+          return;
+        }
+        if (decision.kind === "bind" && reservationPath !== undefined) {
+          const occurrence = decision.occurrence;
+          const threadId = projection.thread.id;
+          const runId = run.id;
+          launchBinding = {
+            runId,
+            environment: DispatchReservation.launchEnvironment(runId, occurrence),
+            verify: Effect.gen(function* () {
+              if (!(yield* runControls.shouldFinalizeRun())) {
+                return "the run's attempt is no longer current";
+              }
+              return DispatchReservation.stillBound({
+                reservationPath,
+                occurrence,
+                threadId,
+                runId,
+                now: DateTime.toEpochMillis(yield* DateTime.now),
+              });
+            }).pipe(Effect.catchCause(() => Effect.succeed("the binding could not be checked"))),
+          };
+        }
+      }
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
@@ -1284,6 +1342,7 @@ export const layer: Layer.Layer<
                 initialProviderItemIdentityVersion:
                   providerThread.nativeMetadata.itemIdentityVersion,
               }),
+          ...(launchBinding === undefined ? {} : { launchBinding }),
         }),
       );
       if (sessionResult._tag === "Failure") {

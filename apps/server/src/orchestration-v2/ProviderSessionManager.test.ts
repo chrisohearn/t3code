@@ -19,6 +19,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  RunId,
   ThreadId,
   ServerSettingsError,
   type ThreadToolOverrides,
@@ -1393,6 +1394,66 @@ it.effect("ProviderSessionManagerV2 opens a duplicate session only once", () =>
         }),
       ),
     );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 opens a bound run only cold and never reuses its session", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const bindings: Array<ProviderAdapter.ProviderAdapterV2LaunchBinding | undefined> = [];
+    const beforeOpen = (input: unknown) =>
+      Effect.sync(() => {
+        bindings.push(
+          (input as { launchBinding?: ProviderAdapter.ProviderAdapterV2LaunchBinding })
+            .launchBinding,
+        );
+      });
+    const launchBinding: ProviderAdapter.ProviderAdapterV2LaunchBinding = {
+      runId: RunId.make("run-bound"),
+      environment: { T3CODE_RUN_ID: "run-bound", T3CODE_DISPATCH_RESERVATION: "occ-a" },
+      verify: Effect.succeed(null),
+    };
+
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-bound-run");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const open = (bound: boolean) =>
+        manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          ...(bound ? { launchBinding } : {}),
+        });
+
+      // A warm session cannot carry a binding: the launcher reads it only when it starts.
+      const warm = yield* open(false);
+      const refused = yield* open(true).pipe(Effect.flip);
+      assert.equal(refused._tag, "ProviderSessionOpenError");
+      assert.strictEqual(yield* open(false), warm);
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+
+      yield* manager.close(providerSessionId);
+      const bound = yield* open(true);
+      assert.equal((yield* Ref.get(state)).openCount, 2);
+      assert.strictEqual(bindings.at(-1), launchBinding);
+
+      // Any later open, bound or not, starts a fresh process instead of reusing the bound one.
+      const next = yield* open(false);
+      assert.notStrictEqual(next, bound);
+      assert.equal((yield* Ref.get(state)).openCount, 3);
+      assert.isUndefined(bindings.at(-1));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, beforeOpen })));
   }),
 );
 

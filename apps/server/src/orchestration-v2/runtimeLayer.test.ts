@@ -95,6 +95,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as DispatchReservation from "./DispatchReservation.ts";
 import { CommandActor } from "./CommandActor.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -16807,3 +16808,143 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+const reservationDirectory = `${process.env["TMPDIR"] ?? "/tmp"}/t3-dispatch-reservation-${process.pid}`;
+const reservationFile = `${reservationDirectory}/reservation.json`;
+const layerReservationTest = makeLayerTest().pipe(
+  Layer.provide(Layer.succeed(DispatchReservation.DispatchReservationFile, reservationFile)),
+);
+
+it.layer(layerReservationTest)("dispatch reservation pins", (it) => {
+  it.effect("pins the occurrence current when T3 accepts the run, and never later", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const reservedThread = ThreadId.make("thread-dispatch-reservation");
+      const otherThread = ThreadId.make("thread-dispatch-reservation-other");
+      const resumedThread = ThreadId.make("thread-dispatch-reservation-resumed");
+      yield* fileSystem.makeDirectory(reservationDirectory, { recursive: true });
+      yield* Effect.addFinalizer(() =>
+        fileSystem.remove(reservationDirectory, { recursive: true }).pipe(Effect.ignore),
+      );
+      const issue = (occurrence: string, threadId: ThreadId = reservedThread) =>
+        fileSystem
+          .writeFileString(
+            `${reservationFile}.writing`,
+            JSON.stringify({
+              schema: 1,
+              occurrence,
+              threadId,
+              // The test clock starts at the epoch.
+              issuedAt: "1970-01-01T00:00:00.000Z",
+              expiresAt: "2999-01-01T00:00:00.000Z",
+            }),
+            { mode: 0o600 },
+          )
+          .pipe(Effect.andThen(fileSystem.rename(`${reservationFile}.writing`, reservationFile)));
+      for (const threadId of [reservedThread, otherThread, resumedThread]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-create`),
+          threadId,
+          projectId: ProjectId.make("dispatch-reservation-project"),
+          title: "Reserved",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: `/tmp/${threadId}`,
+        });
+      }
+      const send = (
+        key: string,
+        options: {
+          readonly threadId?: ThreadId;
+          readonly creationSource?: "web" | "server";
+          readonly manualContinuationOfRunId?: RunId;
+          readonly dispatchMode?:
+            | { readonly type: "queue_after_active" }
+            | { readonly type: "start_immediately" }
+            | { readonly type: "steer_active"; readonly targetRunId: RunId };
+        } = {},
+      ) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: options.creationSource ?? "web",
+          commandId: CommandId.make(`dispatch-reservation-${key}`),
+          threadId: options.threadId ?? reservedThread,
+          messageId: MessageId.make(`dispatch-reservation-${key}`),
+          text: key,
+          attachments: [],
+          ...(options.manualContinuationOfRunId === undefined
+            ? {}
+            : { manualContinuationOfRunId: options.manualContinuationOfRunId }),
+          dispatchMode: options.dispatchMode ?? { type: "queue_after_active" },
+        });
+      const runOf = Effect.fn(function* (key: string, threadId = reservedThread) {
+        const runs = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        return runs.find(
+          (run) => run.userMessageId === MessageId.make(`dispatch-reservation-${key}`),
+        );
+      });
+
+      yield* issue("occ-a");
+      yield* send("first");
+      const first = yield* runOf("first");
+      assert.deepEqual(first?.dispatchReservation, { occurrence: "occ-a" });
+
+      // B replaces A in the same issue instant; the earlier run keeps A.
+      yield* issue("occ-b");
+      yield* send("second");
+      assert.deepEqual((yield* runOf("first"))?.dispatchReservation, { occurrence: "occ-a" });
+      assert.deepEqual((yield* runOf("second"))?.dispatchReservation, { occurrence: "occ-b" });
+
+      // A run the server makes, or one on another thread, is never bound.
+      yield* send("server", { creationSource: "server" });
+      assert.isDefined(yield* runOf("server"));
+      assert.isUndefined((yield* runOf("server"))?.dispatchReservation);
+      yield* send("elsewhere", { threadId: otherThread });
+      assert.isDefined(yield* runOf("elsewhere", otherThread));
+      assert.isUndefined((yield* runOf("elsewhere", otherThread))?.dispatchReservation);
+
+      // A message aimed at a bound run takes its own turn instead of joining it.
+      yield* send("steer", { dispatchMode: { type: "steer_active", targetRunId: first!.id } });
+      const steer = yield* runOf("steer");
+      assert.isDefined(steer, "the steer became its own run");
+      assert.deepEqual(steer?.dispatchReservation, { occurrence: "occ-b" });
+
+      // Resuming a stopped run after its occurrence was replaced keeps the old one.
+      yield* issue("occ-c", resumedThread);
+      yield* send("resumed", {
+        threadId: resumedThread,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const stopped = (yield* runOf("resumed", resumedThread))!;
+      assert.deepEqual(stopped.dispatchReservation, { occurrence: "occ-c" });
+      yield* issue("occ-d", resumedThread);
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`${resumedThread}-interrupted`),
+            type: "run.updated",
+            threadId: resumedThread,
+            runId: stopped.id,
+            occurredAt: stopped.requestedAt,
+            payload: { ...stopped, status: "interrupted", completedAt: stopped.requestedAt },
+          },
+        ],
+      });
+      yield* send("continued", {
+        threadId: resumedThread,
+        manualContinuationOfRunId: stopped.id,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const continued = yield* runOf("continued", resumedThread);
+      assert.isDefined(continued, "the continuation was accepted");
+      assert.deepEqual(continued?.dispatchReservation, { occurrence: "occ-c" });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});

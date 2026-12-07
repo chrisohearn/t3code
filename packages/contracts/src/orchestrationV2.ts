@@ -1040,6 +1040,13 @@ export const OrchestrationV2Run = Schema.Struct({
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**
+   * Fork-only: the dispatch reservation occurrence this run was accepted under, when the server
+   * binds runs to one. Null means the reservation could not be read at acceptance.
+   */
+  dispatchReservation: Schema.optional(
+    Schema.Struct({ occurrence: Schema.NullOr(TrimmedNonEmptyString) }),
+  ),
+  /**
    * Its own field, written by its own event: lifecycle writers hold a copy of the run from when
    * the turn started, and their updates must not put an unanswered run back.
    */

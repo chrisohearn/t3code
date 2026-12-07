@@ -76,6 +76,7 @@ import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as DispatchReservation from "./DispatchReservation.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -584,6 +585,12 @@ function makeLocalCommandHarness(input: {
     readonly switchedProvider?: boolean;
     readonly threadRuntimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   };
+  /** The reservation pin the run was accepted with, and the server's reservation file. */
+  readonly dispatchReservation?: { readonly occurrence: string | null };
+  readonly reservationPath?: string;
+  readonly driver?: string;
+  readonly sessionLive?: boolean;
+  readonly onOpen?: (openInput: unknown) => void;
 }) {
   const settledRuns: Array<string> = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
@@ -615,11 +622,15 @@ function makeLocalCommandHarness(input: {
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
+    ...(input.dispatchReservation === undefined
+      ? {}
+      : { dispatchReservation: input.dispatchReservation }),
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
     driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      input.driver ??
+        (input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode")),
     ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
@@ -1301,7 +1312,7 @@ function makeLocalCommandHarness(input: {
       : (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
           startTurn(ProviderAdapter.resumeTurnInput(input)),
   };
-  const open = vi.fn(() =>
+  const openSession = () =>
     input.sideChat !== undefined
       ? Effect.succeed(sideChatSession as never)
       : input.interruptOpen === true
@@ -1333,8 +1344,11 @@ function makeLocalCommandHarness(input: {
                     startTurn: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
                       startTurn(turn),
                   } as never)
-                : Effect.die("A local command must not open a native session."),
-  );
+                : Effect.die("A local command must not open a native session.");
+  const open = vi.fn((openInput?: unknown) => {
+    input.onOpen?.(openInput);
+    return openSession();
+  });
   const startRootRun = vi.fn<
     (
       input: RunExecutionService.RunExecutionServiceV2StartRootRunInput,
@@ -1576,6 +1590,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
+          isLive: () => Effect.succeed(input.sessionLive === true),
           forgetLoadedProviderThread: () => Effect.void,
           get: () =>
             Effect.succeed(
@@ -1589,6 +1604,7 @@ function makeLocalCommandHarness(input: {
             ),
         }),
         Layer.mock(ProviderAuthService.ProviderAuthService)({ tryHandlePromptCommand }),
+        Layer.succeed(DispatchReservation.DispatchReservationFile, input.reservationPath),
         Layer.mock(RunExecutionService.RunExecutionServiceV2)({
           startRootRun,
           forkBaseline: () => Effect.succeed(Effect.void),
@@ -3116,4 +3132,201 @@ effectIt.effect.each([
       expect.objectContaining({ sentByPerson: false }),
     );
   }),
+);
+
+const withReservationDirectory = <A, E, R>(
+  use: (paths: {
+    readonly reservation: string;
+    readonly write: (occurrence: string) => Effect.Effect<void, PlatformError.PlatformError>;
+  }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "dispatch-reservation-",
+    });
+    const reservation = path.join(directory, "reservation.json");
+    // The owner replaces the file atomically; both occurrences share one issue instant.
+    const write = (occurrence: string) =>
+      fileSystem
+        .writeFileString(
+          `${reservation}.writing`,
+          JSON.stringify({
+            schema: 1,
+            occurrence,
+            threadId: "thread-native-account-command",
+            issuedAt: "2026-09-04T11:00:00.000Z",
+            expiresAt: "2999-01-01T00:00:00.000Z",
+          }),
+          { mode: 0o600 },
+        )
+        .pipe(Effect.andThen(fileSystem.rename(`${reservation}.writing`, reservation)));
+    return yield* use({ reservation, write });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+const readAck = (reservation: string) =>
+  DispatchReservation.readAcknowledgement(DispatchReservation.ackPath(reservation));
+
+effectIt.effect("a stale native turn cannot dispatch through a replacement reservation", () =>
+  withReservationDirectory(({ reservation, write }) =>
+    Effect.gen(function* () {
+      // Accepted under A; the owner issued B before the turn started.
+      yield* write("occ-b");
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        driver: "acpRegistry",
+        dispatchReservation: { occurrence: "occ-a" },
+        reservationPath: reservation,
+        openFailure: new Error("must not open"),
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(readAck(reservation)).toEqual({ kind: "absent" });
+    }),
+  ),
+);
+
+effectIt.effect(
+  "a bound run claims its occurrence before the cold spawn and carries only itself",
+  () =>
+    withReservationDirectory(({ reservation, write }) =>
+      Effect.gen(function* () {
+        yield* write("occ-a");
+        let opened: ProviderAdapter.ProviderAdapterV2LaunchBinding | undefined;
+        let ackAtOpen: ReturnType<typeof readAck> | undefined;
+        const harness = makeLocalCommandHarness({
+          text: "Continue",
+          driver: "acpRegistry",
+          dispatchReservation: { occurrence: "occ-a" },
+          reservationPath: reservation,
+          openFailure: new Error("stop after open"),
+          onOpen: (openInput) => {
+            opened = (
+              openInput as { launchBinding?: ProviderAdapter.ProviderAdapterV2LaunchBinding }
+            ).launchBinding;
+            ackAtOpen = readAck(reservation);
+          },
+        });
+        const runId = harness.projection().runs.at(-1)!.id;
+
+        yield* harness.start;
+
+        expect(harness.open).toHaveBeenCalledTimes(1);
+        expect(ackAtOpen).toMatchObject({
+          kind: "present",
+          value: { occurrence: "occ-a", runId },
+        });
+        expect(opened?.runId).toBe(runId);
+        expect(opened?.environment).toEqual({
+          T3CODE_RUN_ID: runId,
+          T3CODE_DISPATCH_RESERVATION: "occ-a",
+        });
+        // The check every spawn and prompt write makes, against the run as it now stands.
+        const verify = opened!.verify;
+        harness.setProjection({
+          ...harness.projection(),
+          runs: harness
+            .projection()
+            .runs.map((run) => (run.id === runId ? { ...run, status: "running" as const } : run)),
+        });
+        expect(yield* verify).toBeNull();
+        yield* write("occ-b");
+        expect(yield* verify).toBe("the reservation was replaced");
+        yield* write("occ-a");
+        expect(yield* verify).toBeNull();
+        yield* (yield* FileSystem.FileSystem).remove(reservation);
+        expect(yield* verify).toBe("the reservation is gone");
+        yield* write("occ-a");
+        harness.setProjection({
+          ...harness.projection(),
+          runs: harness
+            .projection()
+            .runs.map((run) => (run.id === runId ? { ...run, status: "completed" as const } : run)),
+        });
+        expect(yield* verify).toBe("the run's attempt is no longer current");
+      }),
+    ),
+);
+
+effectIt.effect("a second run cannot take a claimed occurrence", () =>
+  withReservationDirectory(({ reservation, write }) =>
+    Effect.gen(function* () {
+      yield* write("occ-a");
+      expect(
+        DispatchReservation.claim(reservation, {
+          occurrence: "occ-a",
+          threadId: "thread-native-account-command",
+          runId: "run-that-won",
+          boundAt: "2026-09-04T12:00:00.000Z",
+        }),
+      ).toEqual({ kind: "bound" });
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        driver: "acpRegistry",
+        dispatchReservation: { occurrence: "occ-a" },
+        reservationPath: reservation,
+        openFailure: new Error("must not open"),
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(readAck(reservation)).toMatchObject({ value: { runId: "run-that-won" } });
+    }),
+  ),
+);
+
+effectIt.effect.each([
+  { case: "an unreadable reservation", occurrence: null, driver: "acpRegistry", live: false },
+  { case: "a warm session", occurrence: "occ-a", driver: "acpRegistry", live: true },
+  { case: "a driver that cannot carry it", occurrence: "occ-a", driver: "codex", live: false },
+])("a bound run fails closed before the provider with $case", (scenario) =>
+  withReservationDirectory(({ reservation, write }) =>
+    Effect.gen(function* () {
+      yield* write("occ-a");
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        driver: scenario.driver,
+        dispatchReservation: { occurrence: scenario.occurrence },
+        reservationPath: reservation,
+        sessionLive: scenario.live,
+        openFailure: new Error("must not open"),
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(readAck(reservation)).toEqual({ kind: "absent" });
+    }),
+  ),
+);
+
+effectIt.effect("an unbound run opens as before, with no binding, while a reservation exists", () =>
+  withReservationDirectory(({ reservation, write }) =>
+    Effect.gen(function* () {
+      yield* write("occ-a");
+      let opened: unknown;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        driver: "acpRegistry",
+        reservationPath: reservation,
+        openFailure: new Error("stop after open"),
+        onOpen: (openInput) => {
+          opened = openInput;
+        },
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).toHaveBeenCalledTimes(1);
+      expect(opened).not.toHaveProperty("launchBinding");
+      expect(readAck(reservation)).toEqual({ kind: "absent" });
+    }),
+  ),
 );
