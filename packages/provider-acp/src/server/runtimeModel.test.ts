@@ -439,6 +439,39 @@ describe("AcpRuntimeModel", () => {
     expect(changedPathsWith(added)).toEqual(["/work/a.ts", "/elsewhere/b.ts"]);
   });
 
+  it("retains completed execute output for the command panel without expanding progress", () => {
+    const original = `start:${"0".repeat(8_001)}:end`;
+    const huge = `start:${"0".repeat(70_000)}:end`;
+    for (const [kind, status, output, shouldRetain] of [
+      ["execute", "completed", original, true],
+      ["execute", "failed", original, true],
+      ["execute", "in_progress", original, false],
+      ["other", "completed", original, false],
+      ["execute", "completed", huge, false],
+    ] as const) {
+      const result = parseSessionUpdateEvent({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tool-1",
+          kind,
+          status,
+          rawOutput: { output, exit_code: 0 },
+        },
+      } satisfies EffectAcpSchema.SessionNotification);
+      const event = result.events[0];
+      if (event?._tag !== "ToolCallUpdated") throw new Error("expected a ToolCallUpdated event");
+      const raw = event.toolCall.data.rawOutput as { output: string };
+      expect(raw.output.endsWith(":end")).toBe(true);
+      if (shouldRetain) {
+        expect(raw.output).toBe(output);
+      } else {
+        expect(raw.output.startsWith("[Earlier output truncated]")).toBe(true);
+        expect(raw.output).not.toBe(output);
+      }
+    }
+  });
+
   it("bounds an oversized cumulative tool_call_update content buffer to a tail window", () => {
     const hugeText = Array.from({ length: 2_000 }, (_, i) => `line ${i}: ${"x".repeat(50)}`).join(
       "\n",
