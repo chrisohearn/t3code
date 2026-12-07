@@ -345,6 +345,20 @@ printf '%s\n' "$(now)" > "$PRE_RESTART"
 sqlite3 "$DB" "delete from orchestration_v2_projection_runtime_requests;"
 [[ -z "$(recovery_summary)" ]] || fail 'empty restart produced a summary'
 pass 'an idle restart produces no recovery report'
+(
+  printf '%s\nrun r9 %s\n' "$(now '-2 minutes')" "$long_thread" > "$PRE_RESTART"
+  service_uptime() { echo 100; }
+  sleep() {
+    [[ ! -e "$root/continuation-poll" ]] || fail 'wait kept polling after the continuation arrived'
+    touch "$root/continuation-poll"
+    sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r11','$long_thread','running','$(now)',null,'{\"restartContinuationOfRunId\":\"r9\"}');"
+  }
+  wait_for_continuations
+  [[ -e "$root/continuation-poll" ]] || fail 'uptime satisfied the wait without a continuation'
+  [[ "$(recovery_summary)" == "1/1 interrupted run(s) continued; 0 pending request(s) lost" ]] ||
+    fail 'the awaited continuation was not reported'
+) || exit 1
+pass 'the continuation wait matches the interrupted run even when the service is already up'
 
 latest_release() { echo 1; }
 service_uptime() { return 1; }
@@ -390,6 +404,23 @@ restore_db "$root/snap" >/dev/null 2>&1 && fail 'restore with a failed rename re
 [[ "$(cat "$T3HOME/userdata/state.sqlite")" == live2 && "$(cat "$T3HOME/userdata/state.sqlite-wal")" == livewal ]] || fail 'failed rename left an incomplete live set'
 unset -f cp mv
 pass 'a rename that fails part-way puts every live file back'
+(
+  cp() { command cp "${@/--reflink=always/--reflink=auto}"; }
+  mv() {
+    if [[ "$2" == */.restore-*/state.sqlite ]]; then return 1; fi
+    if [[ "$2" == */replaced-*/state.sqlite-wal && "${fail_undo:-0}" == 1 ]]; then return 1; fi
+    command mv "$@"
+  }
+  rc=0; restore_db "$root/snap" >"$root/restore-place" 2>&1 || rc=$?
+  [[ "$rc" == 1 ]] || fail 'a recoverable placement failure returned an unexpected status'
+  [[ "$(cat "$T3HOME/userdata/state.sqlite")" == live2 && "$(cat "$T3HOME/userdata/state.sqlite-wal")" == livewal ]] ||
+    fail 'failed placement did not put the live database and its WAL back'
+  rc=0; fail_undo=1 restore_db "$root/snap" >"$root/restore-undo" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail 'an incomplete undo did not return its distinct status'
+  grep -q 'could not put all live files back' "$root/restore-undo" || fail 'incomplete undo had no recovery diagnostic'
+  ! grep -q 'live files put back' "$root/restore-undo" || fail 'incomplete undo reported success'
+) || exit 1
+pass 'a placement failure restores the live files or reports which directories need recovery'
 # --- Provider canary (2026-11-13 incident) and release archive check.
 sqlite3 "$DB" "alter table orchestration_v2_projection_runs add column provider_instance_id text;" 2>/dev/null || true
 sqlite3 "$DB" "create table if not exists orchestration_v2_projection_turn_items (turn_item_id text, thread_id text, run_id text, type text, status text, updated_at text, payload_json text);" 2>/dev/null || true
@@ -404,10 +435,14 @@ open_fail() { # id instance time [thread] [message]
   sqlite3 "$DB" "insert into orchestration_v2_projection_turn_items (turn_item_id, run_id, type, status, updated_at, payload_json) values ('turn-item:run:$1:signal:provider-session-open-failure','$1','error','failed','$3','{\"failure\":{\"class\":\"provider_error\",\"message\":\"${5:-Cannot create Codex shadow home entry}\"}}');"
 }
 at=$(now '-3 minutes')
-run_row ok1 P completed "$(now '-2 hours')" "$(now '-2 hours')"
+run_row ok1 P completed "$(now '-12 hours')" "$(now '-12 hours')"
 [[ -z "$(broken_instances "$at")" ]] || fail 'canary flagged an instance with no failures'
 open_fail f1 P "$(now '-2 minutes')"; open_fail f2 P "$(now '-1 minute')"
 [[ "$(broken_instances "$at")" == 'P:2' ]] || fail "worked-before instance failing every session not flagged: $(broken_instances "$at")"
+open_fail baseline P "$(now '-10 minutes')" "" "Please sign in again"
+[[ -z "$(broken_instances "$at")" ]] || fail 'a failure that began before the restart was attributed to it'
+run_row baseline_ok P completed "$(now '-9 minutes')" "$(now '-9 minutes')"
+[[ "$(broken_instances "$at")" == 'P:2' ]] || fail 'baseline recovery did not restore the canary signal'
 run_row ok2 P completed "$(now '-90 seconds')" "$(now '-80 seconds')"
 [[ -z "$(broken_instances "$at")" ]] || fail 'instance that still starts sessions flagged'
 open_fail g1 Q "$(now '-2 minutes')"; open_fail g2 Q "$(now '-1 minute')"
@@ -419,13 +454,27 @@ run_row ok4 S completed "$(now '-2 hours')" "$(now '-2 hours')"
 open_fail k1 S "$(now '-2 minutes')" "" "The workspace folder no longer exists"
 open_fail k2 S "$(now '-1 minute')" "" "Please sign in again"
 [[ -z "$(broken_instances "$at")" ]] || fail 'workspace or sign-in failures flagged'
-pass 'canary flags only an instance that worked before and now fails every session on 2+ threads, not environment noise'
+open_fail shadow1 S "$(now '-2 minutes')" "" "Could not authenticate the Codex shadow home"
+open_fail shadow2 S "$(now '-1 minute')" "" "Codex shadow home authentication failed"
+[[ "$(broken_instances "$at")" == 'S:2' ]] || fail 'shadow-home authentication failures were hidden'
+sqlite3 "$DB" "delete from orchestration_v2_projection_runs where provider_instance_id = 'S';"
+pass 'canary distinguishes idle instances and shadow-home failures from pre-existing or environmental failures'
 service_uptime() { echo 400; }; service_version() { echo 2; }; CANARY_POLL_SECONDS=0
 sqlite3 "$DB" "delete from orchestration_v2_projection_runs where run_id = 'ok2';"
 r=$(provider_canary "$at" 2) && fail 'canary passed a broken instance'
 [[ "$r" == *'P:2'* ]] || fail "canary reason: $r"
 sqlite3 "$DB" "delete from orchestration_v2_projection_runs; delete from orchestration_v2_projection_turn_items;"
 provider_canary "$at" 2 >/dev/null || fail 'canary failed with nothing broken'
+(
+  service_version() {
+    if [[ ! -e "$root/canary-once" ]]; then
+      touch "$root/canary-once"
+      return 1
+    fi
+    echo 2
+  }
+  provider_canary "$at" 2 || fail 'one missed poll failed the canary'
+) || exit 1
 service_version() { echo 1; }
 r=$(provider_canary "$at" 2) && fail 'canary passed after the build stopped serving'
 [[ "$r" == *'stopped serving'* ]] || fail "reason: $r"
@@ -544,7 +593,12 @@ EOF
   chmod +x "$root/versions/1/t3" "$root/versions/2/t3"
   rm -f "$AUTO_HOLD" "$GUARD_STATE/bad/2" "$GUARD_STATE/rejected/2" "$root/redirect-svc"
   rm -f "$OUTAGE" "$GUARD_STATE/outage-reported" "$GUARD_STATE/recoveries.log" "$REPORTS"
-  if HEALTH_WAIT_SECONDS=0 cmd_update >"$root/redirect-output" 2>&1; then
+  clock=1000
+  date() {
+    if [[ "$*" == +%s ]]; then echo "$clock"; else command date "$@"; fi
+  }
+  sleep() { clock=$((clock + $1)); SECONDS=$((SECONDS + $1)); }
+  if HEALTH_WAIT_SECONDS=40 cmd_update >"$root/redirect-output" 2>&1; then
     fail 'shadow redirect reported the new release as serving'
   fi
   exec 9>&-
@@ -558,7 +612,7 @@ EOF
   [[ ! -e "$GUARD_STATE/outage-reported" ]] || fail 'shadow redirect left the outage report marker open'
   grep -q 'Codex shadow preflight is not-ready' "$REPORTS" ||
     fail 'shadow redirect was not reported with its cause'
-  grep -q 'recovered on 1 after .* (update 1 -> 2)' "$GUARD_STATE/events.log" ||
+  grep -q 'recovered on 1 after 10 s (update 1 -> 2)' "$GUARD_STATE/events.log" ||
     fail 'shadow redirect did not record recovery on the serving fallback'
 ) || fail 'shadow redirect was mishandled by cmd_update'
 pass 'shadow redirect closes the outage clock, is host-rejected, and keeps the fallback serving'
@@ -655,19 +709,39 @@ active_version() { echo 1; }
 latest_release() { echo 2; }; active_runs() { echo 0; }; quiet_seconds() { echo 99999; }
 svc() { echo "$*" >> "$root/svc-stay"; return 0; }; wait_inactive() { return 0; }; snapshot_db() { echo "$root/snap"; }
 binary_of() { echo /bin/true; }; installed() { return 0; }; is_trusted() { return 0; }
-cur_v=1; active_version() { echo "$cur_v"; }; write_state_for() { :; }; service_version() { echo 2; }
+cur_v=1; active_version() { echo "$cur_v"; }; write_state_for() { cur_v="$1"; }; service_version() { echo 2; }
 can_open() { return 1; }; restore_db() { echo restored > "$root/restored"; }
 provider_canary() { echo 'P:2 broken'; return 1; }
 rm -f "$root/svc-stay" "$root/restored" "$AUTO_HOLD"
 HEALTH_WAIT_SECONDS=30 cmd_update >/dev/null 2>&1 && fail 'stay path reported success'
 [[ -f "$AUTO_HOLD" && ! -e "$root/restored" ]] || fail 'stay path restored the DB or set no hold'
 ! grep -q '^stop' "$root/svc-stay" 2>/dev/null || [[ "$(grep -c '^stop' "$root/svc-stay")" == 1 ]] || fail 'stay path stopped the service for a rollback'
-pass 'a served build failing the canary stays (held) rather than restoring and discarding work'
+[[ ! -e "$OUTAGE" ]] || fail 'the still-serving build left the outage clock open'
+pass 'a still-serving build failing the canary stays held and closes the outage clock'
+exec 9>&-
+(
+  cur_v=1
+  outage_begin() { :; }
+  service_version() {
+    if [[ ! -e "$root/canary-stopped" ]]; then echo 2; fi
+  }
+  provider_canary() { touch "$root/canary-stopped"; echo '2 stopped serving'; return 1; }
+  restore_db() { touch "$root/restore-incomplete"; return 2; }
+  sleep() { :; }
+  rm -f "$root/svc-stay" "$AUTO_HOLD"
+  HEALTH_WAIT_SECONDS=30 cmd_update >"$root/incomplete-output" 2>&1 && fail 'incomplete rollback reported success'
+  [[ -e "$root/restore-incomplete" && -e "$AUTO_HOLD" ]] ||
+    fail 'the stopped build was kept as serving or incomplete restore left no hold'
+  [[ "$(grep -c '^stop ' "$root/svc-stay")" == 2 &&
+    "$(tail -n 1 "$root/svc-stay")" == 'stop --no-block t3code.service' ]] ||
+    fail 'the guard started the service against a partially restored database'
+) || exit 1
+pass 'a build that stops serving leaves the stay path, and an incomplete restore leaves it stopped'
 unset -f provider_canary restore_db can_open
 source <(sed -n '/^restore_db() {/,/^}/p' "$root/functions")
 service_version() { echo 1; }; active_version() { echo 1; }; rm -f "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 
-# prove never records a build the update marked bad, and skips while an update holds the lock.
+# prove respects bad markers and verifies identity again once it gets the service lock.
 eval "$real_snapshot_preflight_reflink"
 # Earlier tests ran cmd_update in this shell, which still holds the service lock on fd 9.
 exec 9>&-
@@ -681,14 +755,52 @@ exec 9>&-
   [[ -e "$GUARD_STATE/bad/5" ]] || fail 'prove cleared a bad marker'
   ! is_healthy 5 || fail 'prove recorded a bad build healthy'
   rm -f "$GUARD_STATE/bad/5"
-  exec 9>>"$LOCK"; flock -n 9
+  exec 9>>"$LOCK"; command flock -n 9
+  sleep() {
+    ! is_healthy 5 || fail 'prove recorded health while an update held the lock'
+    exec 9>&-
+  }
   cmd_prove >/dev/null 2>&1
-  ! is_healthy 5 || fail 'prove recorded health while an update held the lock'
-  exec 9>&-
+  is_healthy 5 || fail 'prove did not retry and record a good build'
+  rm -f "$GUARD_STATE/healthy/5.json"
+  selected=5
+  active_version() { echo "$selected"; }
+  service_version() { echo "$selected"; }
+  flock() {
+    command flock "$@" || return
+    selected=6
+  }
   cmd_prove >/dev/null 2>&1
-  is_healthy 5 || fail 'prove did not record a good build'
+  ! is_healthy 5 && is_healthy 6 || fail 'prove marked the previous selection healthy'
 ) || exit 1
-pass 'prove skips a build marked bad, skips while an update holds the lock, and records a good build'
+pass 'prove respects bad markers, retries contention, and rechecks the selected build under the lock'
+
+(
+  source "$root/functions"
+  launch_log="$root/proof-order"
+  active_version() { echo 1; }
+  installed() { return 0; }
+  is_bad() { return 1; }
+  is_trusted() { return 1; }
+  trust() { echo verified >>"$launch_log"; }
+  can_start() { echo preflight >>"$launch_log"; }
+  binary_of() { echo "$root/fake-launch"; }
+  cat >"$root/fake-launch" <<'EOF'
+#!/bin/bash
+[[ "$1" == __service-launcher ]] || exit 1
+echo launch >>"$PROOF_ORDER_TEST_LOG"
+EOF
+  chmod +x "$root/fake-launch"
+  export PROOF_ORDER_TEST_LOG="$launch_log"
+  systemd-run() {
+    [[ "$*" == *'--on-active=75'* && "${!#}" == prove ]] || fail 'unexpected proof timer'
+    echo proof >>"$launch_log"
+  }
+  cmd_launch
+) || fail 'verified launcher failed'
+[[ "$(cat "$root/proof-order")" == $'verified\npreflight\nproof\nlaunch' ]] ||
+  fail 'health proof was armed ahead of verification or after exec'
+pass 'health proof is scheduled after verification and preflight on a first guarded start'
 
 # A checksummed archive without the binary is rejected. (Earlier tests stub release_binary_sha.)
 source <(sed -n '/^release_binary_sha() {/,/^}/p' "$root/functions")
