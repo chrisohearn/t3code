@@ -203,8 +203,11 @@ export function isAutoSettlementCandidate(
   return !threadHasQueuedTurnStart(thread, nowMs);
 }
 
-/** Limit recovery skips settled threads, so settling one it would resume strands the thread. */
-function limitRecoveryHoldsSettlement(
+/**
+ * Limit recovery skips settled threads, so settling one it would resume strands the thread.
+ * Null when the failure has no arm yet, so new-arm eligibility decides.
+ */
+function limitRecoveryArmHoldsSettlement(
   thread: Pick<
     OrchestrationV2ThreadShell,
     | "status"
@@ -215,9 +218,8 @@ function limitRecoveryHoldsSettlement(
     | "usageLimitResetAt"
     | "limitRecovery"
   >,
-  autoResumeLimitedThreads: boolean,
   nowMs: number,
-): boolean {
+): boolean | null {
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
@@ -237,7 +239,7 @@ function limitRecoveryHoldsSettlement(
   const recovery = thread.limitRecovery;
   return recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt
     ? recovery.autoResume
-    : autoResumeLimitedThreads;
+    : null;
 }
 
 export function resolveAutoSettlementAt(input: {
@@ -378,11 +380,23 @@ export const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       const current = yield* projections.getThreadShell(threadId);
       if (current === null) return false;
-      const { autoResumeLimitedThreads } = yield* settingsService.getSettings;
-      return limitRecoveryHoldsSettlement(
+      const armHolds = limitRecoveryArmHoldsSettlement(
         current,
-        autoResumeLimitedThreads,
         DateTime.toEpochMillis(yield* DateTime.now),
+      );
+      if (armHolds !== null) return armHolds;
+      const { autoResumeLimitedThreads } = yield* settingsService.getSettings;
+      if (!autoResumeLimitedThreads) return false;
+      const { parentThreadId, relationshipToParent } = current.lineage;
+      if (relationshipToParent !== "subagent" || parentThreadId === null) return true;
+      // Matches getLimitRecoveryCandidates: no new arm for a subagent of a settled, archived or
+      // deleted parent. A parent missing from this store does not count as abandoned.
+      const parent = yield* projections.findThread(parentThreadId);
+      return (
+        parent === null ||
+        (parent.settledOverride !== "settled" &&
+          parent.archivedAt === null &&
+          parent.deletedAt === null)
       );
     },
   );

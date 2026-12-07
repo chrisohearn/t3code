@@ -8,10 +8,12 @@ import {
   EventId,
   ProviderInstanceId,
   MessageId,
+  NodeId,
   RuntimeRequestId,
   RunId,
   type OrchestrationV2Run,
   ThreadId,
+  TurnItemId,
   type OrchestrationProjectShell,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -1226,6 +1228,121 @@ describe("ThreadSettlementServiceV2 worker", () => {
           ]);
           expect(yield* Ref.get(fixture.branchCalls)).toEqual([]);
           expect(yield* Ref.get(fixture.summaryCalls)).toEqual([]);
+        }).pipe(Effect.provide(fixture.layer));
+      }).pipe(Effect.provide(projectionStoreSql)),
+  );
+
+  it.effect.each([
+    { parentState: "settled", armed: false, shouldSettle: true },
+    { parentState: "archived", armed: false, shouldSettle: true },
+    { parentState: "deleted", armed: false, shouldSettle: true },
+    { parentState: "active", armed: false, shouldSettle: false },
+    { parentState: "settled", armed: true, shouldSettle: false },
+  ])(
+    "settlement of a limited subagent with parent=$parentState and armed=$armed",
+    ({ parentState, armed, shouldSettle }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+        const parent = {
+          ...appThread("parent", parentState === "settled" ? "settled" : null),
+          archivedAt: parentState === "archived" ? now : null,
+          deletedAt: parentState === "deleted" ? now : null,
+        };
+        const runId = RunId.make("limited-run");
+        const rootNodeId = NodeId.make("limited-root");
+        const child = {
+          ...appThread("child", null),
+          lineage: {
+            rootThreadId: parent.id,
+            parentThreadId: parent.id,
+            relationshipToParent: "subagent" as const,
+          },
+          limitRecovery: armed ? { runId, resetAt, autoResume: true } : null,
+        };
+        for (const thread of [parent, child]) {
+          yield* store.apply({
+            id: EventId.make(`created:${thread.id}`),
+            type: "thread.created",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: thread,
+          });
+        }
+        yield* store.apply({
+          id: EventId.make("failed-run"),
+          type: "run.created",
+          threadId: child.id,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId: child.id,
+            ordinal: 1,
+            providerInstanceId: child.providerInstanceId,
+            modelSelection: child.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("limited-message"),
+            rootNodeId,
+            activeAttemptId: null,
+            status: "failed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("failure"),
+          type: "turn-item.updated",
+          threadId: child.id,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("usage-limit"),
+            threadId: child.id,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: "Usage limit reached",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: {
+              class: "usage_limit",
+              message: "Plan limit reached.",
+              resetAt,
+              code: null,
+              retryable: null,
+            },
+          },
+        });
+        const autoResumeLimitedThreads = !armed;
+        const recoverable = yield* store.getLimitRecoveryCandidates({
+          now: armed ? DateTime.makeUnsafe(resetAt) : now,
+          autoResume: autoResumeLimitedThreads,
+          snooze: false,
+        });
+        expect(recoverable.some((row) => row.id === child.id)).toBe(!shouldSettle);
+        const candidates = yield* store.getSettlementCandidates(child.id);
+        expect(candidates.map((candidate) => candidate.id)).toEqual([child.id]);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([]),
+          projections: store,
+          settings: { ...DEFAULT_SERVER_SETTINGS, autoResumeLimitedThreads },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          const commands = yield* Ref.get(fixture.commands);
+          expect(commands.some((command) => command.threadId === child.id)).toBe(shouldSettle);
         }).pipe(Effect.provide(fixture.layer));
       }).pipe(Effect.provide(projectionStoreSql)),
   );
