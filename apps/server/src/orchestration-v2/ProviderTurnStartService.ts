@@ -1,4 +1,8 @@
-import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
+import {
+  WORKSPACE_MISSING_ERROR_CODE,
+  missingWorkspaceMessage,
+  scheduledStartupRefusalCode,
+} from "@t3tools/contracts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -94,6 +98,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ScheduledStartupVerification from "./ScheduledStartupVerification.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   isRestartNoteContinuation,
@@ -427,6 +432,7 @@ export const layer: Layer.Layer<
   | ProviderSessionManager.ProviderSessionManagerV2
   | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicy.RuntimePolicyV2
+  | ScheduledStartupVerification.ScheduledStartupVerifier
   | TurnItemPositionStore.TurnItemPositionStoreV2
   | ThreadRoles.ThreadRoles
   | TaskFolders.TaskFolders
@@ -448,6 +454,7 @@ export const layer: Layer.Layer<
     const dispatchReservationFile = yield* DispatchReservation.DispatchReservationFile;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const scheduledStartup = yield* ScheduledStartupVerification.ScheduledStartupVerifier;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -824,6 +831,36 @@ export const layer: Layer.Layer<
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
         });
+      }
+      // Fork: an opted-in scheduled occurrence starts only as the scheduler first sent it.
+      const scheduled = yield* scheduledStartup.verify({
+        threadId,
+        run,
+        runs: projection.runs,
+        message,
+      });
+      if (scheduled._tag === "Refused") {
+        yield* settleRunBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "scheduled-startup-refused",
+          status: "failed",
+          now: yield* DateTime.now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          item: {
+            type: "error",
+            title: "Scheduled run refused",
+            failure: makeProviderFailure({
+              class: "validation_error",
+              code: scheduledStartupRefusalCode(scheduled.reason),
+              message: `This scheduled run did not start because it does not match what its task originally sent (${scheduled.reason}).`,
+            }),
+          },
+        });
+        return;
       }
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) => new ProviderTurnStartError({ runId, cause })),

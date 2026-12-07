@@ -98,6 +98,7 @@ export interface ThreadLaunchInitialMessage {
   readonly clientRequestId?: string;
   readonly messageId?: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly scheduledDelivery?: import("@t3tools/contracts").OrchestrationV2ScheduledDelivery;
   readonly senderThreadId?: ThreadId;
   readonly senderClient?: OrchestrationV2SenderClient;
   readonly text: string;
@@ -1647,6 +1648,9 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
+                ...(input.initialMessage.scheduledDelivery === undefined
+                  ? {}
+                  : { scheduledDelivery: input.initialMessage.scheduledDelivery }),
                 ...(input.initialMessage.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: input.initialMessage.senderThreadId }),

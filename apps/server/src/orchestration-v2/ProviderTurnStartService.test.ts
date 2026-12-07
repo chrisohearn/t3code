@@ -81,6 +81,7 @@ import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ScheduledStartupVerification from "./ScheduledStartupVerification.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ThreadRoles from "../persistence/ThreadRoles.ts";
 
@@ -248,6 +249,9 @@ function startWithMissingWorktree(
         }),
         Layer.mock(RunExecutionService.RunExecutionServiceV2)({ startRootRun }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({}),
+        Layer.mock(ScheduledStartupVerification.ScheduledStartupVerifier)({
+          verify: () => Effect.succeed({ _tag: "NotRequired" }),
+        }),
         Layer.mock(ThreadRoles.ThreadRoles)({ get: () => Effect.undefined }),
       ),
     ),
@@ -1616,6 +1620,9 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({
           resolve: resolveRuntimePolicy,
+        }),
+        Layer.mock(ScheduledStartupVerification.ScheduledStartupVerifier)({
+          verify: () => Effect.succeed({ _tag: "NotRequired" }),
         }),
         Layer.mock(ThreadRoles.ThreadRoles)({
           get: () =>

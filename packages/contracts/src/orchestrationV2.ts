@@ -1757,12 +1757,25 @@ export const OrchestrationV2SenderClient = Schema.Struct({
 });
 export type OrchestrationV2SenderClient = typeof OrchestrationV2SenderClient.Type;
 
+/**
+ * Fork: the scheduler's record of an opted-in occurrence, stamped on its first dispatch only. A run
+ * starts only after its message matches this record. Clients cannot send it.
+ */
+export const OrchestrationV2ScheduledDelivery = Schema.Struct({
+  /** The task incarnation that sent it. */
+  taskCreatedAt: IsoDateTime,
+  /** SHA-256 of the full delivered text as UTF-8, lowercase hex. */
+  textSha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+});
+export type OrchestrationV2ScheduledDelivery = typeof OrchestrationV2ScheduledDelivery.Type;
+
 export const OrchestrationV2ConversationMessage = Schema.Struct({
   postOnly: Schema.optional(Schema.Boolean),
   posted: Schema.optional(Schema.Boolean),
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),
+  scheduledDelivery: Schema.optional(OrchestrationV2ScheduledDelivery),
   /** A message that named no model; it runs on the thread's selection at start. */
   followsThreadSelection: Schema.optional(Schema.Literal(true)),
   senderThreadId: Schema.optional(ThreadId),
@@ -3685,6 +3698,7 @@ export const OrchestrationV2Command = Schema.Union([
         context: Schema.optional(OrchestrationMessageContext),
         titleSeed: Schema.optional(TrimmedNonEmptyString),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
+        scheduledDelivery: Schema.optional(OrchestrationV2ScheduledDelivery),
         senderThreadId: Schema.optional(ThreadId),
         // Fork: the launch's idempotency key and authenticated MCP sender, as message.dispatch keeps them.
         clientRequestId: Schema.optional(TrimmedNonEmptyString),
@@ -3967,6 +3981,8 @@ export const OrchestrationV2Command = Schema.Union([
     guestMessageId: Schema.optional(GuestMessageId),
     ...OrchestrationV2CreationFields,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
+    /** Server-only; see OrchestrationV2ScheduledDelivery. */
+    scheduledDelivery: Schema.optional(OrchestrationV2ScheduledDelivery),
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     senderClient: Schema.optional(OrchestrationV2SenderClient),

@@ -60,6 +60,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ScheduledStartupVerification from "./ScheduledStartupVerification.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -191,10 +192,21 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   ),
 );
 
+const layerScheduledStartupVerifierProvided = ScheduledStartupVerification.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerEventStoreProvided,
+      layerCommandReceiptStoreProvided,
+      ProjectionStore.layer,
+    ),
+  ),
+);
+
 const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerContextHandoffServiceProvided,
+      layerScheduledStartupVerifierProvided,
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,

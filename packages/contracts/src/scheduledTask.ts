@@ -256,11 +256,34 @@ export const ScheduledTaskOutputSchema = Schema.Record(Schema.String, Schema.Jso
     'Result schema for this occurrence. Completion requires a valid submitted result with completion: "complete".',
 });
 
+/**
+ * Why an opted-in occurrence's run was refused before its provider started. The run fails with
+ * the failure code `scheduled-startup:<reason>`.
+ */
+export const ScheduledStartupRefusalReason = Schema.Literals([
+  /** No accepted original dispatch of this occurrence by the scheduler. */
+  "source_unavailable",
+  /** The run, message, task or thread is not the one the original dispatch recorded. */
+  "source_mismatch",
+  /** The text about to be delivered is not the text the scheduler sent. */
+  "digest_mismatch",
+  "task_missing",
+  "task_disabled",
+  /** The task was deleted and recreated under the same id after the dispatch. */
+  "task_replaced",
+]);
+export type ScheduledStartupRefusalReason = typeof ScheduledStartupRefusalReason.Type;
+
+export const scheduledStartupRefusalCode = (reason: ScheduledStartupRefusalReason) =>
+  `scheduled-startup:${reason}` as const;
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   requiredOutputSchema: Schema.optional(ScheduledTaskOutputSchema),
+  /** Each occurrence's run starts only after it matches what the scheduler first sent. */
+  verifyStartup: Schema.optional(Schema.Boolean),
   enabled: Schema.Boolean,
   schedule: ScheduledTaskSchedule,
   projectId: ProjectId,
@@ -318,6 +341,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   requiredOutputSchema: Schema.optional(Schema.NullOr(ScheduledTaskOutputSchema)),
+  /** Omitted: keep the stored setting. */
+  verifyStartup: Schema.optional(Schema.Boolean),
   enabled: Schema.Boolean,
   schedule: ScheduledTaskUpsertSchedule,
   projectId: ProjectId,

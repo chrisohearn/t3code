@@ -115,11 +115,12 @@ export function withCreationProvenance(
       return { ...rest, ...provenance };
     }
     case "message.dispatch": {
-      // Only the server re-sends a failed run on its fallback model.
+      // Only the server re-sends a failed run on its fallback model or stamps a scheduled delivery.
       const {
         senderClient: _senderClient,
         failoverOfRunId: _failoverOfRunId,
         failoverNotice: _failoverNotice,
+        scheduledDelivery: _scheduledDelivery,
         ...rest
       } = command;
       return { ...rest, ...provenance };
@@ -181,6 +182,7 @@ export interface ThreadManagementSendInput {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly scheduledDelivery?: import("@t3tools/contracts").OrchestrationV2ScheduledDelivery;
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly senderClient?: import("@t3tools/contracts").OrchestrationV2SenderClient;
@@ -1023,6 +1025,9 @@ const make = Effect.gen(function* () {
       threadId: input.threadId,
       messageId: input.messageId,
       ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
+      ...(input.scheduledDelivery === undefined
+        ? {}
+        : { scheduledDelivery: input.scheduledDelivery }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
       ...(input.senderClient === undefined ? {} : { senderClient: input.senderClient }),

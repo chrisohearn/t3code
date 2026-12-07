@@ -61,6 +61,13 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  scheduledDeliveryDigest,
+  scheduledOutputContinuationMessageId,
+  scheduledOutputContinuationText,
+  scheduledTaskCommandId,
+  scheduledTaskMessageId,
+} from "../orchestration-v2/ScheduledStartupVerification.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -249,6 +256,7 @@ interface ScheduledTaskRow {
   readonly title: string;
   readonly prompt: string;
   readonly required_output_schema_json: string | null;
+  readonly verify_startup: number | null;
   readonly enabled: number;
   readonly schedule_json: string;
   readonly project_id: string;
@@ -514,6 +522,7 @@ const decodeRow = Effect.fnUntraced(
       ...(row.required_output_schema_json == null
         ? {}
         : { requiredOutputSchema: yield* decodeOutputSchemaJson(row.required_output_schema_json) }),
+      ...(row.verify_startup === 1 ? { verifyStartup: true } : {}),
       enabled: row.enabled === 1,
       schedule,
       projectId: row.project_id,
@@ -664,6 +673,7 @@ export const layer = Layer.effect(
         title,
         prompt,
         required_output_schema_json,
+        verify_startup,
         enabled,
         schedule_json,
         project_id,
@@ -708,6 +718,7 @@ export const layer = Layer.effect(
         title,
         prompt,
         required_output_schema_json,
+        verify_startup,
         enabled,
         schedule_json,
         project_id,
@@ -794,6 +805,7 @@ export const layer = Layer.effect(
           title,
           prompt,
           required_output_schema_json,
+          verify_startup,
           enabled,
           schedule_json,
           project_id,
@@ -820,6 +832,7 @@ export const layer = Layer.effect(
           ${task.title},
           ${task.prompt},
           ${task.requiredOutputSchema === undefined ? null : JSON.stringify(task.requiredOutputSchema)},
+          ${task.verifyStartup === true ? 1 : null},
           ${task.enabled ? 1 : 0},
           ${JSON.stringify(task.schedule)},
           COALESCE((
@@ -850,6 +863,7 @@ export const layer = Layer.effect(
           title = excluded.title,
           prompt = excluded.prompt,
           required_output_schema_json = excluded.required_output_schema_json,
+          verify_startup = excluded.verify_startup,
           enabled = excluded.enabled,
           schedule_json = excluded.schedule_json,
           project_id = excluded.project_id,
@@ -1144,9 +1158,7 @@ export const layer = Layer.effect(
           shell.settledAt != null
         )
           return undefined;
-        const continuationId = MessageId.make(
-          `scheduled-output-continuation:${messageId}:${checkpointRevision}`,
-        );
+        const continuationId = scheduledOutputContinuationMessageId(messageId, checkpointRevision);
         const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
         const existing = runs.find((run) => run.userMessageId === continuationId);
         if (existing !== undefined) return existing.id;
@@ -1158,7 +1170,7 @@ export const layer = Layer.effect(
           commandId: CommandId.make(continuationId),
           messageId: continuationId,
           scheduledTaskId: taskId,
-          text: `Continue the scheduled occurrence for original run ${originalRunId} in this thread. Verify what already happened before repeating any effect. Submit its structured result with the original run_id. For incomplete work, submit checkpoint_revision only for documented forward progress beyond ${checkpointRevision}.`,
+          text: scheduledOutputContinuationText(originalRunId, checkpointRevision),
           attachments: [],
           createdBy: "system",
           creationSource: "server",
@@ -1662,9 +1674,19 @@ export const layer = Layer.effect(
           webhook === undefined
             ? directRunFireKey(active.id, startedAt, trigger)
             : `${active.id}:webhook:${webhook.deliveryId}`;
-        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
-        const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+        const commandId = scheduledTaskCommandId(fireKey);
+        const messageId = scheduledTaskMessageId(fireKey);
         const prompt = webhook?.prompt ?? active.prompt;
+        // Recorded with the first dispatch only; a replay keeps the original's.
+        const delivery =
+          active.verifyStartup === true
+            ? {
+                scheduledDelivery: {
+                  taskCreatedAt: active.createdAt,
+                  textSha256: scheduledDeliveryDigest(prompt),
+                },
+              }
+            : {};
         const threadMode = scheduledTaskThreadMode(active);
         const output =
           active.requiredOutputSchema === undefined
@@ -1685,6 +1707,7 @@ export const layer = Layer.effect(
               threadId,
               messageId,
               scheduledTaskId: active.id,
+              ...delivery,
               text: prompt,
               ...output,
               attachments: [],
@@ -1730,6 +1753,7 @@ export const layer = Layer.effect(
                       initialMessage: {
                         messageId,
                         scheduledTaskId: active.id,
+                        ...delivery,
                         text: prompt,
                         ...output,
                         attachments: [],
@@ -2353,6 +2377,9 @@ export const layer = Layer.effect(
         title: input.title,
         prompt: input.prompt,
         ...(outputSchema == null ? {} : { requiredOutputSchema: outputSchema }),
+        ...((input.verifyStartup ?? existingTask?.verifyStartup) === true
+          ? { verifyStartup: true }
+          : {}),
         enabled: input.enabled,
         schedule,
         projectId,
