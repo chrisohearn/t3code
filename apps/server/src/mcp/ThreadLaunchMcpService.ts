@@ -39,6 +39,7 @@ import {
   providerOptionDescriptors,
   refuseAgentModePick,
   resolveRuntimeMode,
+  selectedModelDescriptors,
 } from "./delegatedTaskModes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { requireAdvertisedModel, withWorkspaceModels } from "./providerModels.ts";
@@ -465,7 +466,16 @@ const launch = Effect.fn("ThreadLaunchMcpService.launch")(
       const modelSelection =
         validatedModelSelection ??
         launchedModel ??
-        (caller && modelSelectionWithoutUltracode(caller.modelSelection)) ??
+        (caller &&
+          modelSelectionWithoutUltracode(
+            caller.modelSelection,
+            selectedModelDescriptors(
+              yield* ProviderRegistry.ProviderRegistry.pipe(
+                Effect.flatMap((registry) => registry.getProviders),
+              ),
+              caller.modelSelection,
+            ),
+          )) ??
         (projectDefaults
           ? resolveNewThreadModelSelection({
               defaultSelection: projectDefaults.defaultModelSelection,

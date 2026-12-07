@@ -148,6 +148,26 @@ export const providerOptionDescriptors = (
 ): ReadonlyArray<ProviderOptionDescriptor> =>
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
+/** The options the selection's own model advertises, when its provider lists the model. */
+export const selectedModelDescriptors = (
+  providers: ReadonlyArray<{
+    readonly instanceId: string;
+    readonly models: ReadonlyArray<{
+      readonly slug: string;
+      readonly capabilities?:
+        | { readonly optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor> | undefined }
+        | null
+        | undefined;
+    }>;
+  }>,
+  selection: Pick<ModelSelection, "instanceId" | "model"> | undefined,
+): ReadonlyArray<ProviderOptionDescriptor> | undefined =>
+  selection === undefined
+    ? undefined
+    : providers
+        .find((provider) => provider.instanceId === selection.instanceId)
+        ?.models.find((model) => model.slug === selection.model)?.capabilities?.optionDescriptors;
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
   return input.role === undefined || input.role === "general"

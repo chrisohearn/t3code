@@ -98,6 +98,28 @@ describe("descriptor helpers", () => {
     ]);
   });
 
+  it("turns Ultracode off explicitly when the model's default is on", () => {
+    const defaultOn = [
+      { id: "ultracode", label: "Ultracode", type: "boolean" as const, currentValue: true },
+    ];
+    const off = { id: "ultracode", value: false };
+    expect(withoutUltracode(undefined, defaultOn)).toEqual([off]);
+    expect(
+      withoutUltracode(
+        [
+          { id: "effort", value: "high" },
+          { id: "ultracode", value: true },
+        ],
+        defaultOn,
+      ),
+    ).toEqual([{ id: "effort", value: "high" }, off]);
+    const alreadyOff = [{ id: "effort", value: "high" }, off];
+    expect(withoutUltracode(alreadyOff, defaultOn)).toBe(alreadyOff);
+    const defaultOff = [{ id: "ultracode", label: "Ultracode", type: "boolean" as const }];
+    const untouched = [{ id: "effort", value: "high" }];
+    expect(withoutUltracode(untouched, defaultOff)).toBe(untouched);
+  });
+
   it("compares complete model selections independent of option ordering", () => {
     const left = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4", [
       { id: "reasoningEffort", value: "high" },

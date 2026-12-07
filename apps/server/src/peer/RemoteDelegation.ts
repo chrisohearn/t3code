@@ -40,6 +40,7 @@ import {
   providerOptionDescriptors,
   resolveInteractionMode,
   resolveRuntimeMode,
+  selectedModelDescriptors,
   taskPrompt,
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
@@ -335,7 +336,12 @@ const make = Effect.gen(function* () {
         );
       }
       let inheritedOptionsForRemote =
-        inheritedOptions === undefined ? undefined : withoutUltracode(inheritedOptions);
+        inheritedOptions === undefined
+          ? undefined
+          : withoutUltracode(
+              inheritedOptions,
+              selectedModelDescriptors(yield* providerRegistry.getProviders, inherited),
+            );
       if (inheritedOptionsForRemote !== undefined && !canCarryAgentMode) {
         inheritedOptionsForRemote = withoutAgentModePicks(
           inheritedOptionsForRemote,

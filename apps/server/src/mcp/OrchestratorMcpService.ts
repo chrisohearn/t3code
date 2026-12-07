@@ -167,6 +167,7 @@ import {
   resolveInteractionMode,
   resolveRuntimeMode,
   runtimeModeRank,
+  selectedModelDescriptors,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
 import {
@@ -2046,7 +2047,10 @@ const make = Effect.gen(function* () {
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
     let options = inheritsOptions
       ? knownOptions(
-          withoutUltracode(withLegacyUltracodeEffort(descriptors, inheritedSelection.options)),
+          withoutUltracode(
+            withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+            descriptors,
+          ),
           descriptors,
         )
       : undefined;
@@ -2733,7 +2737,10 @@ const make = Effect.gen(function* () {
         );
       }
       const modelSelection = parent
-        ? modelSelectionWithoutUltracode(parent.thread.modelSelection)
+        ? modelSelectionWithoutUltracode(
+            parent.thread.modelSelection,
+            selectedModelDescriptors(yield* loadProviders, parent.thread.modelSelection),
+          )
         : yield* projectDefaultModelSelection(project);
       const derivedTitle = promptTitle(input.prompt);
       const title =
@@ -3140,6 +3147,7 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
       const inherited = parent?.thread.modelSelection;
+      const inheritedDescriptors = selectedModelDescriptors(providers, inherited);
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
         ...(scope.client?.linked ? {} : { jarvisPlaybookResource: JarvisPlaybook.URI }),
@@ -3148,11 +3156,8 @@ const make = Effect.gen(function* () {
         inheritedModel: inherited?.model ?? null,
         inheritedOptions:
           knownOptions(
-            withoutUltracode(inherited?.options),
-            providers
-              .find((provider) => provider.instanceId === inherited?.instanceId)
-              ?.models.find((model) => model.slug === inherited?.model)?.capabilities
-              ?.optionDescriptors,
+            withoutUltracode(inherited?.options, inheritedDescriptors),
+            inheritedDescriptors,
           ) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,

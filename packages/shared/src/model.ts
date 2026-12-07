@@ -239,10 +239,22 @@ export function withLegacyUltracodeEffort<
 
 // Ultracode is opted into per thread. Remembered composer options, delegated tasks and scheduled
 // tasks must not carry it into another thread; the legacy effort level keeps its xhigh effort.
+// Pass the model's descriptors where known: a model whose default is Ultracode needs an explicit off.
 export function withoutUltracode<
   Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
->(selections: Selections): Selections | Array<ProviderOptionSelection> {
+>(
+  selections: Selections,
+  descriptors?: ReadonlyArray<ProviderOptionDescriptor> | null,
+): Selections | Array<ProviderOptionSelection> {
+  const needsExplicitOff =
+    descriptors?.some(
+      (descriptor) =>
+        descriptor.id === "ultracode" &&
+        descriptor.type === "boolean" &&
+        descriptor.currentValue === true,
+    ) === true && getRawSelectionValueById(selections, "ultracode") !== false;
   if (
+    !needsExplicitOff &&
     !selections?.some(
       (selection) =>
         (selection.id === "ultracode" && selection.value === true) ||
@@ -251,17 +263,21 @@ export function withoutUltracode<
   ) {
     return selections;
   }
-  return selections.flatMap((selection) =>
+  const kept = (selections ?? []).flatMap((selection) =>
     selection.id === "ultracode" && selection.value === true
       ? []
       : selection.id === "effort" && selection.value === "ultracode"
         ? [{ id: "effort", value: "xhigh" }]
         : [selection],
   );
+  return needsExplicitOff ? [...kept, { id: "ultracode", value: false }] : kept;
 }
 
-export function modelSelectionWithoutUltracode(selection: ModelSelection): ModelSelection {
-  const options = withoutUltracode(selection.options);
+export function modelSelectionWithoutUltracode(
+  selection: ModelSelection,
+  descriptors?: ReadonlyArray<ProviderOptionDescriptor> | null,
+): ModelSelection {
+  const options = withoutUltracode(selection.options, descriptors);
   return options === selection.options
     ? selection
     : createModelSelection(selection.instanceId, selection.model, options);

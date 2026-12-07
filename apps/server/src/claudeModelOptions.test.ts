@@ -2,7 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
 
+import { withoutUltracode } from "@t3tools/shared/model";
+
 import { compileClaudeModelSelection } from "./claudeModelOptions.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  scopeClaudeModelCatalog,
+} from "./provider/ClaudeModelCatalog.ts";
 
 const selection = (
   model: string,
@@ -88,4 +94,45 @@ describe("compileClaudeModelSelection", () => {
       expect(unconfigured.settings).toEqual({});
     },
   );
+
+  it("turns off a default-on Ultracode that carries into another thread", () => {
+    const catalog = scopeClaudeModelCatalog(BUNDLED_CLAUDE_MODEL_CATALOG, [
+      {
+        slug: "gateway-ultra",
+        name: "Gateway Ultra",
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Reasoning",
+              type: "select",
+              options: [
+                { id: "high", label: "High" },
+                { id: "ultracode", label: "Ultracode", isDefault: true },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    const descriptors = catalog.models.find((entry) => entry.model.slug === "gateway-ultra")?.model
+      .capabilities?.optionDescriptors;
+    const compile = (options: NonNullable<ModelSelection["options"]>) =>
+      compileClaudeModelSelection(selection("gateway-ultra", options), catalog);
+
+    expect(compile([]).settings.ultracode).toBe(true);
+    for (const inherited of [
+      [],
+      [{ id: "ultracode", value: true }],
+      [{ id: "effort", value: "ultracode" }],
+    ] satisfies Array<NonNullable<ModelSelection["options"]>>) {
+      expect(compile(withoutUltracode(inherited, descriptors))).toMatchObject({
+        effort: "xhigh",
+        settings: { ultracode: false },
+      });
+    }
+    expect(compile(withoutUltracode([{ id: "effort", value: "high" }], descriptors))).toMatchObject(
+      { effort: "high", settings: { ultracode: false } },
+    );
+  });
 });
