@@ -21,7 +21,7 @@ import ForkMigration0016 from "./ForkMigrations/016_ThreadRolesAndPresets.ts";
 import ForkMigration0017 from "./ForkMigrations/017_ApprovalAutoReview.ts";
 import ForkMigration0018 from "./ForkMigrations/018_ProjectSettingsSyncOutbox.ts";
 import ForkMigration0019 from "./ForkMigrations/019_ScheduledTaskRequiredOutput.ts";
-import ForkMigration0021 from "./ForkMigrations/021_ScheduledTaskStartupVerification.ts";
+import ForkMigration0020 from "./ForkMigrations/020_ScheduledTaskStartupVerification.ts";
 // Fork-only migrations, recorded in their own table so upstream keeps every id in
 // effect_sql_migrations. They run after all upstream migrations. Add new ones here, never in
 // Migrations.ts, and never rename one: the repair below finds old rows by name. See FORK.md.
@@ -45,7 +45,7 @@ const forkMigrationEntries = [
   [17, "ApprovalAutoReview", ForkMigration0017],
   [18, "ProjectSettingsSyncOutbox", ForkMigration0018],
   [19, "ScheduledTaskRequiredOutput", ForkMigration0019],
-  [21, "ScheduledTaskStartupVerification", ForkMigration0021],
+  [20, "ScheduledTaskStartupVerification", ForkMigration0020],
 ] as const;
 
 export const FORK_MIGRATIONS_TABLE = "t3_fork_migrations";
