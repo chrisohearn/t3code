@@ -7,6 +7,7 @@ on:
       - "scripts/fork/host/t3-update-guard/**"
       - "scripts/fork/upstream-*.sh"
       - "scripts/fork/test-upstream-stable-tag.sh"
+      - "scripts/fork/publish-release.sh"
       - ".github/workflows/fork-host-guard.yml"
   push:
     branches: [integration/mcp-events-20261109]
@@ -14,6 +15,7 @@ on:
       - "scripts/fork/host/t3-update-guard/**"
       - "scripts/fork/upstream-*.sh"
       - "scripts/fork/test-upstream-stable-tag.sh"
+      - "scripts/fork/publish-release.sh"
 
 permissions:
   contents: read

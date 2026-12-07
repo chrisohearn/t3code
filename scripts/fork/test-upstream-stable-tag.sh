@@ -143,6 +143,9 @@ git init -q -b integration "$release_repo"
 git -C "$release_repo" config user.name t
 git -C "$release_repo" config user.email t@t
 printf 'release tree\n' >"$release_repo/tree.txt"
+git -C "$release_repo" add tree.txt
+git -C "$release_repo" commit -q -m upstream-preview
+git -C "$release_repo" tag v0.1.11-preview.20261120.1
 mkdir -p "$release_repo/scripts/fork"
 printf 'older publisher\n' >"$release_repo/scripts/fork/publish-release.sh"
 git -C "$release_repo" add tree.txt scripts/fork/publish-release.sh
@@ -217,7 +220,7 @@ chmod +x "$tmp/release-bin/gh"
 )
 if grep -Fq 'Upstream sync test note.' "$tmp/release-notes" &&
   grep -Fq 'Codex shadow compatibility:' "$tmp/release-notes"; then
-  echo 'ok   first release includes the Codex shadow compatibility note'
+  echo 'ok   an upstream preview does not suppress the first compatibility note'
 else
   echo 'FAIL first release omits the Codex shadow compatibility note'
   fail=1
@@ -248,7 +251,7 @@ printf 'archive\n' >"$next_artifacts/t3-$next_version-linux-x64.tar.gz"
 )
 if grep -Fq 'Later upstream sync note.' "$tmp/next-release-notes" &&
   ! grep -Fq 'Codex shadow compatibility:' "$tmp/next-release-notes"; then
-  echo 'ok   later release retires the Codex shadow compatibility note'
+  echo 'ok   a newer upstream preview does not repeat the retired compatibility note'
 else
   echo 'FAIL later release repeated the Codex shadow compatibility note'
   fail=1
