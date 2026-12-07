@@ -4630,6 +4630,117 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
+  it.live("keeps a scheduled delivery stamp when the occurrence switches provider", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("scheduled-delivery-provider-switch");
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          instanceId: CODEX_MODEL_SELECTION.instanceId,
+          driver: CODEX_DRIVER,
+          capabilities: CodexProviderCapabilitiesV2,
+          modelSelection: CODEX_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+          nativeThreadGeneration: yield* Ref.make(0),
+        }),
+        makeTestAdapter({
+          instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+          driver: CLAUDE_DRIVER,
+          capabilities: ClaudeProviderCapabilitiesV2,
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          responseByRunOrdinal: {},
+          capturedTurns,
+          nativeThreadGeneration: yield* Ref.make(0),
+        }),
+      ]);
+      const threadId = ThreadId.make("thread:scheduled-delivery-provider-switch");
+      const scheduledDelivery = {
+        taskCreatedAt: "2026-12-01T00:00:00.000Z",
+        textSha256: "a".repeat(64),
+      };
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("command:scheduled-delivery-provider-switch:create"),
+          threadId,
+          projectId: ProjectId.make("project:scheduled-delivery-provider-switch"),
+          title: "Scheduled delivery across a provider switch",
+          modelSelection: CODEX_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("command:scheduled-delivery-provider-switch:user"),
+          threadId,
+          messageId: MessageId.make("message:scheduled-delivery-provider-switch:user"),
+          text: "user",
+          attachments: [],
+          modelSelection: CODEX_MODEL_SELECTION,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        yield* orchestrator.streamStoredEvents.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.ordinal === 1 &&
+              event.payload.status === "completed",
+          ),
+          Stream.runHead,
+          Effect.andThen(worker.drain()),
+        );
+        const scheduledMessageId = MessageId.make(
+          "message:scheduled-delivery-provider-switch:scheduled",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "system",
+          creationSource: "server",
+          commandId: CommandId.make("command:scheduled-delivery-provider-switch:scheduled"),
+          threadId,
+          messageId: scheduledMessageId,
+          text: "scheduled",
+          attachments: [],
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          dispatchMode: { type: "queue_after_active" },
+          scheduledTaskId: ScheduledTaskId.make("scheduled-delivery-provider-switch"),
+          scheduledDelivery,
+        });
+        const message = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
+          (candidate) => candidate.id === scheduledMessageId,
+        );
+        assert.deepStrictEqual(message?.scheduledDelivery, scheduledDelivery);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "scheduled-delivery-provider-switch",
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: {
+                  type: "readOnly",
+                  access: { type: "fullAccess" },
+                  networkAccess: false,
+                },
+              },
+            },
+            layerRegistry,
+          ),
+        ),
+      );
+    }),
+  );
+
   // regression: #44614 a delegated task's completion woke the scheduled fresh run's session
   it.live("wakes the thread's own session for a delegated task after a scheduled fresh run", () =>
     Effect.gen(function* () {

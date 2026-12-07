@@ -65,6 +65,7 @@ import * as RunExecutionService from "../RunExecutionService.ts";
 import * as RunFinalizationService from "../RunFinalizationService.ts";
 import * as ThreadTitleRegenerationService from "../ThreadTitleRegenerationService.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
+import * as ScheduledStartupVerification from "../ScheduledStartupVerification.ts";
 import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../../workspace/TaskFolderStore.ts";
 import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
@@ -495,6 +496,9 @@ export function layerWithRegistry<Error>(
     Layer.provide(
       Layer.mergeAll(
         layerContextHandoffServiceProvided,
+        ScheduledStartupVerification.layer.pipe(
+          Layer.provide(Layer.merge(layerStores, layerDatabase)),
+        ),
         layerEventSinkProvided,
         IdAllocator.layer,
         layerStores,
