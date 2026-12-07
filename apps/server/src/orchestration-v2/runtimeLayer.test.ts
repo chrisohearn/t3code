@@ -16945,6 +16945,40 @@ it.layer(layerReservationTest)("dispatch reservation pins", (it) => {
       const continued = yield* runOf("continued", resumedThread);
       assert.isDefined(continued, "the continuation was accepted");
       assert.deepEqual(continued?.dispatchReservation, { occurrence: "occ-c" });
+
+      // Through the real turn-start read: the pin reaches the start, which refuses this driver
+      // before any provider session opens (the test adapter dies if one is opened).
+      const startedThread = ThreadId.make("thread-dispatch-reservation-started");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${startedThread}-create`),
+        threadId: startedThread,
+        projectId: ProjectId.make("dispatch-reservation-project"),
+        title: "Reserved",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: `/tmp/${startedThread}`,
+      });
+      yield* issue("occ-e", startedThread);
+      yield* send("started", {
+        threadId: startedThread,
+        dispatchMode: { type: "start_immediately" },
+      });
+      yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+      const started = yield* orchestrator.getThreadProjection(startedThread);
+      const startedRun = started.runs.find(
+        (run) => run.userMessageId === MessageId.make("dispatch-reservation-started"),
+      );
+      assert.equal(startedRun?.status, "failed");
+      assert.isTrue(
+        started.turnItems.some(
+          (item) => item.type === "error" && item.title === "Dispatch reservation refused this run",
+        ),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

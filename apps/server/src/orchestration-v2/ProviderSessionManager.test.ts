@@ -2020,6 +2020,92 @@ const idleReleaseAroundRun = (start: "compactThread" | "resumeTurn") =>
   });
 
 it.effect.each([
+  { binding: "bound", liveAfterTurn: false },
+  { binding: "unbound", liveAfterTurn: true },
+] as const)(
+  "ProviderSessionManagerV2 ends a $binding session's process after its turn: $liveAfterTurn",
+  ({ binding, liveAfterTurn }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread-${binding}-session-after-turn`);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          ...(binding === "bound"
+            ? {
+                launchBinding: {
+                  runId,
+                  environment: { T3CODE_RUN_ID: runId },
+                  verify: Effect.succeed(null),
+                },
+              }
+            : {}),
+        });
+        const subscriber = yield* runtime.subscribeEvents!;
+        const terminal = yield* subscriber.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: `native-${threadId}`,
+        });
+        yield* runtime.resumeTurn!({
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        yield* Queue.offer(queue!, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThread.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: `native-turn-${binding}`,
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(terminal);
+        // Far short of the idle timeout: only a bound session is already gone.
+        yield* TestClock.adjust("10 millis");
+        assert.equal(yield* manager.isLive(providerSessionId), liveAfterTurn);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }),
+);
+
+it.effect.each([
   { run: "compaction", start: "compactThread" },
   { run: "manual continuation", start: "resumeTurn" },
 ] as const)(
