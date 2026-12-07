@@ -277,6 +277,8 @@ export interface AcpAdapterV2RuntimeInput {
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  /** Fork-only: see `AcpSessionRuntimeOptions.promptFence`. */
+  readonly promptFence?: Effect.Effect<string | null>;
   readonly resumeSessionId?: string;
   readonly interruptPromptOnCancel?: boolean;
   readonly sessionMeta?: NonNullable<AcpSessionRuntime.AcpSessionRuntimeOptions["sessionMeta"]>;
@@ -3746,9 +3748,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             mcpServers: mcpContext.servers,
             acpMcpServers: mcpContext.acpServers,
             httpMcpServers: mcpContext.httpServers,
-            ...(mcpContext.processEnvironment === undefined
-              ? {}
-              : { processEnvironment: mcpContext.processEnvironment }),
+            ...(input.launchBinding === undefined
+              ? mcpContext.processEnvironment === undefined
+                ? {}
+                : { processEnvironment: mcpContext.processEnvironment }
+              : {
+                  // Every spawn of a bound session carries the same run, so a restart keeps it.
+                  processEnvironment: {
+                    ...mcpContext.processEnvironment,
+                    ...input.launchBinding.environment,
+                  },
+                  promptFence: input.launchBinding.verify,
+                }),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
@@ -9596,6 +9607,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return mcpBridge;
         });
 
+        // Fork-only: a bound session's process may start only while its run may still reach it.
+        const checkLaunchBinding =
+          input.launchBinding === undefined
+            ? Effect.void
+            : input.launchBinding.verify.pipe(
+                Effect.flatMap((refusal) =>
+                  refusal === null
+                    ? Effect.void
+                    : Effect.fail(
+                        new EffectAcpErrors.AcpSpawnError({
+                          cause: new Error(`Launch binding refused: ${refusal}`),
+                        }),
+                      ),
+                ),
+              );
+
         const spawnAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
@@ -9604,6 +9631,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Scope.close(runtimeScope, Exit.void);
           }
           runtimeScope = yield* Scope.make();
+          yield* checkLaunchBinding;
           const mcpContext = yield* readMcpContext(threadId);
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
@@ -9684,6 +9712,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
           let replacementMcpBridge: AcpMcpOverAcpBridge | undefined;
           const startup = Effect.gen(function* () {
+            yield* checkLaunchBinding;
             const mcpContext = yield* readMcpContext(threadId);
             replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
             const replacementRuntime = yield* flavor

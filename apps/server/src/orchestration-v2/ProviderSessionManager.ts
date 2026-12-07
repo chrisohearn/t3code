@@ -268,6 +268,8 @@ export interface ProviderSessionManagerV2Shape {
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
     readonly initialProviderItemIdentityVersion?: 2;
+    /** Fork-only: needs a cold session, which then serves this run alone. */
+    readonly launchBinding?: ProviderAdapter.ProviderAdapterV2LaunchBinding;
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterV2SessionRuntime,
     ProviderSessionManagerV2Error
@@ -371,6 +373,11 @@ interface LiveSessionEntry {
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
+  /**
+   * Fork-only: a session opened for one bound run is "bound"; once its turn ends it is "spent",
+   * released as soon as it is idle and never reused.
+   */
+  readonly launchBinding?: "bound" | "spent";
 }
 
 interface IdleThreadUnload {
@@ -1988,7 +1995,8 @@ export const layerWithOptions = (
 
         yield* cancelIdleFiber(entry.idleFiber);
         const generation = entry.idleGeneration + 1;
-        const idleFiber = yield* Effect.sleep(Duration.millis(idleTimeoutFor(entry.runtime))).pipe(
+        const idleDelay = entry.launchBinding === "spent" ? 0 : idleTimeoutFor(entry.runtime);
+        const idleFiber = yield* Effect.sleep(Duration.millis(idleDelay)).pipe(
           Effect.andThen(releaseIfStillIdle({ providerSessionId, generation })),
           Effect.forkIn(layerScope),
         );
@@ -2294,6 +2302,7 @@ export const layerWithOptions = (
               updated.set(key, {
                 ...entry,
                 busyTurns,
+                ...(entry.launchBinding === "bound" ? { launchBinding: "spent" as const } : {}),
               });
               return updated;
             });
@@ -3682,7 +3691,32 @@ export const layerWithOptions = (
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
               if (live !== undefined) yield* releaseForLinkedEnvironments(live);
+              // Fork-only: a session bound to one run is never reused, by that run or any other.
+              const bound = (yield* Ref.get(sessions)).get(key);
+              if (bound?.launchBinding !== undefined) {
+                yield* releaseEntry({
+                  providerSessionId: input.providerSessionId,
+                  reason: "manual_shutdown",
+                  detail: "A session bound to one run is not reused.",
+                }).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSessionOpenError({
+                        instanceId: input.modelSelection.instanceId,
+                        providerSessionId: input.providerSessionId,
+                        cause,
+                      }),
+                  ),
+                );
+              }
               const existing = (yield* Ref.get(sessions)).get(key);
+              if (existing !== undefined && input.launchBinding !== undefined) {
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                  cause: "A run bound to a dispatch reservation needs a cold provider session.",
+                });
+              }
               const target = {
                 providerSessionId: input.providerSessionId,
                 instanceId: input.modelSelection.instanceId,
@@ -3749,6 +3783,9 @@ export const layerWithOptions = (
                           initialProviderItemIdentityVersion:
                             input.initialProviderItemIdentityVersion,
                         }),
+                    ...(input.launchBinding === undefined
+                      ? {}
+                      : { launchBinding: input.launchBinding }),
                   }),
                 )
                 .pipe(
@@ -3809,6 +3846,7 @@ export const layerWithOptions = (
                 idleFiber: null,
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
+                ...(input.launchBinding === undefined ? {} : { launchBinding: "bound" as const }),
               };
               // Publish the entry and its generation in one step, so an interruption cannot leave a
               // live replacement whose release still looks stale.

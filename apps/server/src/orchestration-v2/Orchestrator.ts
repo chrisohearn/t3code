@@ -213,6 +213,7 @@ import {
   runtimeModeCeilingRefusal,
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
+import * as DispatchReservation from "./DispatchReservation.ts";
 import {
   applyToProjection,
   emptyProjection,
@@ -1964,6 +1965,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const config = yield* ServerConfig.ServerConfig;
+  const dispatchReservationFile = yield* DispatchReservation.DispatchReservationFile;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
@@ -7504,6 +7506,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Target run ${input.targetRunId} was not found.`,
       });
     }
+    if (targetRun.dispatchReservation !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause: "A run bound to a dispatch reservation takes no steer.",
+      });
+    }
     yield* ensureSteeringMessage(input.command, input);
     // An explicit restart already gives up the turn, so only steering holds commands back.
     if (!input.forceRestart && isSlashCommand(input)) {
@@ -8928,8 +8937,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const output = outputSchema === undefined ? {} : { outputSchema };
+    // Fork-only: a continuation keeps its predecessor's reservation pin, or its lack of one, so a
+    // turn accepted under one occurrence never takes on a later one. Server-made runs take none.
+    const pinnedPredecessorId = continuedRunId ?? command.failoverOfRunId;
+    const dispatchReservationPin =
+      dispatchReservationFile === undefined
+        ? undefined
+        : pinnedPredecessorId !== undefined
+          ? projection.runs.find((run) => run.id === pinnedPredecessorId)?.dispatchReservation
+          : command.creationSource === "server" ||
+              command.delegatedCompletion !== undefined ||
+              command.steerFollowUpOfRunId !== undefined
+            ? undefined
+            : DispatchReservation.pinAtAcceptance({
+                reservation: DispatchReservation.readReservation(dispatchReservationFile),
+                threadId: command.threadId,
+                now: DateTime.toEpochMillis(yield* DateTime.now),
+              });
+    const reservation =
+      dispatchReservationPin === undefined ? {} : { dispatchReservation: dispatchReservationPin };
+    // A bound run is one whole turn: it takes no steer and never joins another run.
+    const steeredRunId =
+      dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active"
+        ? dispatchMode.targetRunId
+        : undefined;
+    const steersPinnedRun =
+      steeredRunId !== undefined &&
+      projection.runs.find((run) => run.id === steeredRunId)?.dispatchReservation !== undefined;
     if (
-      (freshContext || command.outputSchema !== undefined) &&
+      (freshContext ||
+        command.outputSchema !== undefined ||
+        dispatchReservationPin !== undefined ||
+        steersPinnedRun) &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       dispatchMode = { type: "queue_after_active" };
@@ -9611,6 +9650,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
+        ...reservation,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -10064,6 +10104,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
+        ...reservation,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -10942,6 +10983,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
+      ...reservation,
     };
     const attempt: OrchestrationV2RunAttempt = {
       id: attemptId,
@@ -14055,6 +14097,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "Automatic completion deliveries cannot be promoted to Steer.",
       });
     }
+    if (queuedRun.dispatchReservation !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A run bound to a dispatch reservation cannot be promoted to Steer.",
+      });
+    }
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
@@ -14115,6 +14164,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "A message that asks for a result can't steer the current turn.",
+      });
+    }
+    if (target?.dispatchReservation !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A run bound to a dispatch reservation takes no steer.",
       });
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.

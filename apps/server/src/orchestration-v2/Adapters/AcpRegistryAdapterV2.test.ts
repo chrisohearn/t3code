@@ -1640,6 +1640,140 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("a session bound to one run carries it to the agent and fences each prompt", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const requestLogPath = yield* fileSystem.makeTempFileScoped({ prefix: "bound-acp-" });
+      const instanceId = ProviderInstanceId.make("acp-registry-bound-run");
+      const threadId = ThreadId.make("thread-acp-registry-bound-run");
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawnEnvironments: Array<Record<string, unknown> | undefined> = [];
+      const capturingSpawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (command._tag === "StandardCommand") spawnEnvironments.push(command.options.env);
+        }).pipe(Effect.andThen(spawner.spawn(command))),
+      );
+      const withCapturedSpawns = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, capturingSpawner),
+        );
+      const adapter = yield* withCapturedSpawns(
+        makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "claude-acp" }),
+          environment: {},
+        }).pipe(
+          Effect.provide(
+            Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
+              resolve: () =>
+                Effect.succeed({
+                  distribution: "local" as const,
+                  spawn: {
+                    command: process.execPath,
+                    args: [mockAgentPath],
+                    env: { T3_ACP_SESSION_LIFECYCLE: "1", T3_ACP_REQUEST_LOG_PATH: requestLogPath },
+                  },
+                }),
+            }),
+          ),
+        ),
+      );
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      // The reservation owner replaces the occurrence between the two turns.
+      let refusal: string | null = null;
+      let verified = 0;
+      const runtime = yield* withCapturedSpawns(
+        adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-registry-bound-run"),
+          modelSelection,
+          runtimePolicy,
+          launchBinding: {
+            runId: RunId.make("run-bound-a"),
+            environment: { T3CODE_RUN_ID: "run-bound-a", T3CODE_DISPATCH_RESERVATION: "occ-a" },
+            verify: Effect.sync(() => {
+              verified += 1;
+              return refusal;
+            }),
+          },
+        }),
+      );
+      const providerThread = yield* withCapturedSpawns(
+        runtime.ensureThread({ threadId, modelSelection, runtimePolicy }),
+      );
+      const agentEnvironment = spawnEnvironments.find(
+        (environment) => environment?.T3_ACP_SESSION_LIFECYCLE === "1",
+      );
+      assert.isDefined(agentEnvironment, "the agent itself must have been spawned");
+      assert.equal(agentEnvironment?.T3CODE_RUN_ID, "run-bound-a");
+      assert.equal(agentEnvironment?.T3CODE_DISPATCH_RESERVATION, "occ-a");
+      const spawnChecks = verified;
+      assert.isAtLeast(spawnChecks, 1, "the spawn checks the binding first");
+
+      const promptsSent = fileSystem
+        .readFileString(requestLogPath)
+        .pipe(
+          Effect.map(
+            (log) =>
+              log.split("\n").filter((line) => line.includes('"method":"session/prompt"')).length,
+          ),
+        );
+      const terminalStatus = runtime.events.pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.take(1),
+        Stream.runHead,
+        Effect.map((event) =>
+          Option.isSome(event) && event.value.type === "turn.terminal"
+            ? event.value.status
+            : undefined,
+        ),
+      );
+      const now = yield* DateTime.now;
+      const turn = (ordinal: number) =>
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal });
+
+      const firstTerminal = yield* Effect.forkChild(terminalStatus);
+      yield* runtime.startTurn(turn(1));
+      assert.equal(yield* Fiber.join(firstTerminal), "completed");
+      assert.equal(yield* promptsSent, 1);
+      assert.isAbove(verified, spawnChecks, "the prompt write checks the binding");
+
+      refusal = "the reservation was replaced";
+      const secondTerminal = yield* Effect.forkChild(terminalStatus);
+      const second = yield* Effect.exit(runtime.startTurn(turn(2)));
+      if (Exit.isSuccess(second)) {
+        assert.notEqual(yield* Fiber.join(secondTerminal), "completed");
+      } else {
+        yield* Fiber.interrupt(secondTerminal);
+      }
+      assert.equal(yield* promptsSent, 1, "no prompt reaches the agent after the replacement");
+
+      // The refused process was retired; a later turn's restart is refused before it spawns.
+      const agentSpawns = () =>
+        spawnEnvironments.filter((environment) => environment?.T3_ACP_SESSION_LIFECYCLE === "1")
+          .length;
+      const spawnsBeforeRestart = agentSpawns();
+      const thirdTerminal = yield* Effect.forkChild(terminalStatus);
+      const third = yield* Effect.exit(withCapturedSpawns(runtime.startTurn(turn(3))));
+      if (Exit.isSuccess(third)) {
+        assert.notEqual(yield* Fiber.join(thirdTerminal), "completed");
+      } else {
+        yield* Fiber.interrupt(thirdTerminal);
+      }
+      assert.equal(agentSpawns(), spawnsBeforeRestart, "no process starts for a replaced binding");
+      assert.equal(yield* promptsSent, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each(["before", "after"] as const)(
     "reconciles a full prompt echo %s acknowledgment",
     (ordering) =>

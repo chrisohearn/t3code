@@ -172,6 +172,11 @@ export interface AcpSessionRuntimeOptions {
   };
   readonly onIncomingRequest?: EffectAcpClient.AcpClientOptions["onIncomingRequest"];
   readonly onTermination?: (error: EffectAcpErrors.AcpError) => Effect.Effect<void>;
+  /**
+   * Checked at each prompt write: null sends it; a reason retires the process unsent. Fork-only,
+   * for a process bound to one run.
+   */
+  readonly promptFence?: Effect.Effect<string | null>;
   readonly onOutgoingResponseFailure?: EffectAcpClient.AcpClientOptions["onOutgoingResponseFailure"];
   readonly onOutgoingResponse?: EffectAcpClient.AcpClientOptions["onOutgoingResponse"];
   readonly onUndecodableNotification?: EffectAcpClient.AcpClientOptions["onUndecodableNotification"];
@@ -2898,6 +2903,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             promptDispatchSemaphore.withPermit(
               Effect.gen(function* () {
                 const started = yield* getStartedState;
+                const fenced =
+                  options.promptFence === undefined ? null : yield* options.promptFence;
+                if (fenced !== null) {
+                  const refusal = new EffectAcpErrors.AcpRequestError({
+                    code: -32603,
+                    errorMessage: `Prompt not sent: ${fenced}`,
+                    method: "session/prompt",
+                  });
+                  yield* retireRuntime(refusal);
+                  return yield* refusal;
+                }
                 yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
                 yield* Ref.set(assistantUpdatesOpenRef, true);
                 const requestPayload = {
