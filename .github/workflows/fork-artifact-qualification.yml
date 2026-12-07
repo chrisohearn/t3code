@@ -177,6 +177,7 @@ jobs:
       cli_archive: true
       launch_check: false
       relay_client_tracing: false
+      qualify_windows_preview_feed: true
       verify_runner: windows-2025
 
   windows_installer_identity:

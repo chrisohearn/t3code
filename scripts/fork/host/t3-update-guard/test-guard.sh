@@ -219,6 +219,9 @@ pass 'healthy latest is a successful no-op'
 latest_release() { echo 2; }; is_bad() { return 1; }; is_healthy() { return 0; }
 release_binary_sha() { echo 1234; }
 mkdir -p "$(dirname "$DB")"; : >"$DB"
+# Service-transition fixtures simulate a host that passed the filesystem preflight.
+real_snapshot_preflight_reflink=$(declare -f snapshot_preflight_reflink)
+snapshot_preflight_reflink() { return 0; }
 svc() { echo "$*" >> "$root/svc"; return 1; }
 cmd_update --now >/dev/null 2>&1 && fail 'failed stop accepted'
 [[ "$(head -1 "$root/svc")" == 'stop --no-block t3code.service' ]] || fail 'unexpected service calls'
@@ -326,15 +329,16 @@ stat_is_exiting_d '123 (node) D 1 1 1 0 -1 4194368 0 0' && fail 'plain D state c
 stat_is_exiting_d '123 (node) S 1 1 1 0 -1 4194372 0 0' && fail 'sleeping task counted'
 pass '/proc stat parsing finds D state with PF_EXITING, whatever the comm'
 
-printf '%s\nrun r1 A\nrun r9 B\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" > "$PRE_RESTART"
+long_thread=mcp:launch:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+printf '%s\nrun r1 A\nrun r9 %s\nreq q2\nreq q3\nreq q4\n' "$(now '-2 minutes')" "$long_thread" > "$PRE_RESTART"
 sqlite3 "$DB" "insert into orchestration_v2_projection_runs values ('r2','A','running','$(now '-1 minute')',null,'{\"restartContinuationOfRunId\":\"r1\"}');
-  insert into orchestration_v2_projection_runs values ('r10','B','running','$(now '-1 minute')',null,'{}');
+  insert into orchestration_v2_projection_runs values ('r10','$long_thread','running','$(now '-1 minute')',null,'{}');
   insert into orchestration_v2_projection_runtime_requests values ('q2','cancelled','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q3','expired','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q4','resolved','$(now '-1 minute')');
   insert into orchestration_v2_projection_runtime_requests values ('q5','cancelled','$(now '-1 minute')');"
 s=$(recovery_summary)
-[[ "$s" == '1/2 interrupted run(s) continued; not continued: B; 2 pending request(s) lost' ]] || fail "summary: $s"
+[[ "$s" == "1/2 interrupted run(s) continued; not continued: $long_thread; 2 pending request(s) lost" ]] || fail "summary: $s"
 [[ ! -e "$PRE_RESTART" ]] || fail 'pre-restart record kept after summary'
 pass 'recovery summary matches continuations to their runs and counts only requests pending at the stop'
 printf '%s\n' "$(now)" > "$PRE_RESTART"
@@ -493,6 +497,7 @@ pass 'shadow-only rollback failure restarts the database-compatible build withou
 exec 9>&-
 (
   source "$root/functions"
+  snapshot_preflight_reflink() { return 0; }
   sim_active_version=1
   manager_ready() { return 0; }
   latest_release() { echo 2; }
@@ -577,6 +582,7 @@ exit 42
 EOF
   chmod +x "$root/failing-copy-bin/cp"
   PATH="$root/failing-copy-bin:$PATH"
+  eval "$real_snapshot_preflight_reflink"
   if snapshot_preflight_reflink >/dev/null 2>&1; then exit 1; fi
   [[ -z "$(find "$SNAPSHOTS" -mindepth 1 -maxdepth 1 -name '.reflink-preflight.*' -print -quit)" ]] || exit 1
   if snapshot_db diagnostic-copy >/dev/null 2>"$root/snapshot-copy-failure.log"; then exit 1; fi
@@ -593,7 +599,7 @@ exit "${CMP_EXIT:-1}"
 EOF
   cat >"$root/failing-copy-bin/cp" <<'EOF'
 #!/bin/bash
-exec /usr/bin/cp "$@"
+exec /usr/bin/cp "${@/--reflink=always/--reflink=auto}"
 EOF
   snapshot_db diagnostic-copy-retry retain-all "$diagnostic_dir" skip-compare >/dev/null || exit 1
   failure_archive=$(find "$GUARD_STATE/snapshot-receipts" -mindepth 1 -maxdepth 1 -type f -name 'copy-failure-*.json' -print -quit)
@@ -662,6 +668,7 @@ source <(sed -n '/^restore_db() {/,/^}/p' "$root/functions")
 service_version() { echo 1; }; active_version() { echo 1; }; rm -f "$AUTO_HOLD" "$GUARD_STATE/bad/2"
 
 # prove never records a build the update marked bad, and skips while an update holds the lock.
+eval "$real_snapshot_preflight_reflink"
 # Earlier tests ran cmd_update in this shell, which still holds the service lock on fd 9.
 exec 9>&-
 (

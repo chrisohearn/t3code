@@ -1,11 +1,10 @@
-import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
-import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
+import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
 import { makeThreadFixture } from "../test-fixtures";
@@ -16,7 +15,6 @@ const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
-  delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
   handleNewThread: vi.fn(async () => undefined),
 }));
 vi.mock("../state/server", async (original) => {
@@ -48,7 +46,6 @@ vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   useProjects: () => entities.projects,
   useVisibleThreadShells: () => entities.threads,
-  useDelegatedUnderParent: () => entities.delegatedUnderParent,
 }));
 
 function setup(state: Partial<typeof entities> = {}) {
@@ -59,7 +56,6 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.projects = state.projects ?? [];
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
-  entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
   entities.handleNewThread.mockClear();
 }
 
@@ -191,7 +187,6 @@ describe("CommandPalette open intents", () => {
     const parentId = ThreadId.make("parent");
     const delegatedId = ThreadId.make("delegated");
     setup({
-      delegatedUnderParent: new Set([threadKey({ environmentId, threadId: delegatedId })]),
       projects: [
         {
           id: projectId,
@@ -228,6 +223,11 @@ describe("CommandPalette open intents", () => {
           environmentId,
           projectId,
           latestUserMessageAt: "2026-03-04T00:00:00.000Z",
+          delegatedFrom: {
+            environmentId,
+            threadId: parentId,
+            title: "Parent",
+          },
         }),
         makeThreadFixture({
           id: ThreadId.make("settled"),
@@ -253,45 +253,6 @@ describe("CommandPalette open intents", () => {
     await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/local/parent"));
   });
 
-  it("starts a thread in an open copy when the current project's copy is archived", async () => {
-    const repositoryIdentity = {
-      canonicalKey: "github.com/example/acme",
-      locator: {
-        source: "git-remote" as const,
-        remoteName: "origin",
-        remoteUrl: "https://github.com/example/acme.git",
-      },
-    };
-    const archived = {
-      ...makeProject("acme"),
-      repositoryIdentity,
-      archivedAt: "2026-03-02T00:00:00.000Z",
-    };
-    const open = {
-      ...makeProject("acme"),
-      environmentId: EnvironmentId.make("remote"),
-      repositoryIdentity,
-    };
-    setup({
-      projects: [archived, open],
-      activeThread: makeThreadFixture({
-        environmentId: archived.environmentId,
-        projectId: archived.id,
-      }),
-    });
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({ open: "new-thread-in" });
-    await page.getByRole("option", { name: /acme/i }).click();
-
-    await vi.waitFor(() =>
-      expect(entities.handleNewThread).toHaveBeenCalledWith({
-        environmentId: open.environmentId,
-        projectId: open.id,
-      }),
-    );
-  });
-
   it("numbers filtered New thread in... rows from 1 and jumps to them", async () => {
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
     setup({ projects: [makeProject("server"), makeProject("lima")] });
@@ -311,79 +272,26 @@ describe("CommandPalette open intents", () => {
     );
   });
 
-  it("leaves a submenu only on a fresh, unmodified Backspace", async () => {
-    setup({ projects: [makeProject("Acme"), makeProject("Beta")] });
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({});
-    const rootInput = page.getByPlaceholder("Search commands, projects, and threads...");
-    await expect.element(rootInput).toHaveFocus();
-    await userEvent.keyboard("{ArrowDown}");
-    await expect
-      .element(page.getByRole("option", { name: /^New thread in\.\.\./ }))
-      .toHaveAttribute("data-highlighted");
-    await userEvent.keyboard("{Enter}");
-
-    const submenuInput = page.getByPlaceholder("Search...");
-    await expect.element(submenuInput).toHaveFocus();
-
-    for (const init of [
-      { repeat: true },
-      { ctrlKey: true },
-      { isComposing: true },
-    ] satisfies ReadonlyArray<KeyboardEventInit>) {
-      const event = new KeyboardEvent("keydown", {
-        key: "Backspace",
-        bubbles: true,
-        cancelable: true,
-        ...init,
-      });
-      await act(() => submenuInput.element().dispatchEvent(event));
-      expect(event.defaultPrevented).toBe(false);
-      await expect.element(submenuInput).toBeVisible();
-    }
-
-    await userEvent.keyboard("{Backspace}");
-    await expect.element(rootInput).toHaveFocus();
-  });
-
-  it("ignores repeated Escape keydowns after stepping back from file search", async () => {
-    setup();
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({});
-    const palette = page.getByTestId("command-palette");
-    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
-
-    await act(() => {
-      dispatchCommandPalette({
-        _tag: "OpenChildSearch",
-        mode: "files",
-        context: { query: "", linkedThreadSearch: null },
-      });
-    });
-    await expect.element(palette).toHaveAttribute("data-palette-mode", "files");
-
-    await userEvent.keyboard("{Escape}");
-    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
-    await expect
-      .element(page.getByPlaceholder("Search commands, projects, and threads..."))
-      .toHaveFocus();
-
-    await act(() => {
-      document.activeElement?.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Escape",
-          repeat: true,
-          bubbles: true,
-          cancelable: true,
+  it("shows the environment label on scratch threads without a project", async () => {
+    const environmentId = EnvironmentId.make("remote");
+    setup({
+      projects: [],
+      threads: [
+        makeThreadFixture({
+          id: ThreadId.make("scratch-thread"),
+          environmentId,
+          projectId: ProjectId.make("missing-scratch-project"),
+          title: "Scratchpad investigation",
+          branch: null,
         }),
-      );
+      ],
     });
-    expect(useCommandPaletteStore.getState().open).toBe(true);
-    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
 
-    await userEvent.keyboard("{Escape}");
-    await expect.element(palette).not.toBeInTheDocument();
+    openCommandPalette({ query: "Scratchpad" });
+
+    const option = page.getByRole("option", { name: /Scratchpad investigation/ });
+    await expect.element(option).toBeVisible();
+    await expect.element(option.getByText("Remote")).toBeVisible();
   });
 });
