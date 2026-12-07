@@ -1,4 +1,11 @@
-import { CommandId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -43,13 +50,61 @@ export const readSettlementJournal = Effect.fn("SettlementJournal.read")(functio
   } as const;
 });
 
+const coveredIncompleteOutcome = Schema.Struct({
+  itemId: TurnItemId,
+  runId: RunId,
+  nativeId: Schema.String,
+  updatedAt: Schema.String,
+  objective: Schema.String,
+  incompleteRevision: Schema.String,
+  acceptedRevision: Schema.String,
+  receiptRef: Schema.String,
+  providerObjective: Schema.optionalKey(Schema.Struct({ id: Schema.String, revision: Schema.Int })),
+});
+
 export type ManagedSettlementBinding = Parameters<typeof readSettlementJournal>[0] & {
   readonly environmentId: string;
   readonly attemptId: string;
   readonly fenceId: string;
   readonly expectedNativeRevision: string;
+  readonly coveredIncompleteOutcomes?: readonly (typeof coveredIncompleteOutcome.Type)[];
   readonly expectedRosterRevision: { readonly source: number; readonly fingerprint: string };
 };
+
+const decodeTaskOutcome = Schema.decodeUnknownOption(
+  Schema.Struct({
+    ws9_task_outcome: Schema.Struct({
+      admission_id: Schema.String,
+      objective_id: Schema.String,
+      objective_revision: Schema.Int,
+      state: Schema.String,
+    }),
+  }),
+);
+
+export function hasUncoveredIncompleteOutcome(
+  item: OrchestrationV2TurnItem,
+  coverage: ManagedSettlementBinding["coveredIncompleteOutcomes"],
+): boolean {
+  if (item.type !== "dynamic_tool" || item.nativeItemRef?.driver !== "acpRegistry") return false;
+  const nativeId = item.nativeItemRef.nativeId;
+  if (!nativeId?.startsWith("ws9-task-outcome-")) return false;
+  const outcome = Option.getOrUndefined(decodeTaskOutcome(item.output))?.ws9_task_outcome;
+  if (outcome?.state !== "incomplete" && item.toolName !== "Task acceptance: incomplete") {
+    return false;
+  }
+  return !coverage?.some(
+    (covered) =>
+      covered.itemId === item.id &&
+      covered.runId === item.runId &&
+      covered.nativeId === nativeId &&
+      covered.updatedAt === DateTime.formatIso(item.updatedAt) &&
+      (outcome === undefined ||
+        (nativeId === `ws9-task-outcome-${outcome.admission_id}` &&
+          covered.providerObjective?.id === outcome.objective_id &&
+          covered.providerObjective.revision === outcome.objective_revision)),
+  );
+}
 
 export type ManagedSettlementReconciliation =
   | { readonly status: "pending" }
@@ -96,6 +151,7 @@ const settlementFenceCheck = Schema.Struct({
   commandType: Schema.Literals(["thread.settle", "thread.auto-settle"]),
   fenceId: Schema.String,
   expectedNativeRevision: Schema.String,
+  coveredIncompleteOutcomes: Schema.optionalKey(Schema.Array(coveredIncompleteOutcome)),
   expectedRosterRevision: Schema.Struct({ source: Schema.Int, fingerprint: Schema.String }),
 });
 
