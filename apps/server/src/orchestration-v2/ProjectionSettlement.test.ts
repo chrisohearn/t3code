@@ -268,6 +268,7 @@ it.effect(
       for (const candidate of candidates) {
         const expected = shell.threads.find((thread) => thread.id === candidate.id)!;
         assert.deepEqual(candidate.pendingBackgroundTasks, expected.pendingBackgroundTasks);
+        assert.isFalse(candidate.usageLimitFailureRecorded);
         const settings = {
           pullRequest: null,
           nowMs: DateTime.toEpochMillis(now),

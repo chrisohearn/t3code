@@ -261,6 +261,8 @@ export type ProjectionSettlementCandidate = Pick<
   Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
     readonly latestResumingMessageAt: DateTime.Utc | null;
+    /** Any failed usage-limit error item; false means limit recovery cannot hold the thread. */
+    readonly usageLimitFailureRecorded: boolean;
   };
 
 const ProjectionCheckpointContext = Schema.Struct({
@@ -1378,6 +1380,7 @@ type SettlementThreadRow = Pick<
   | "latest_user_message_at"
 > & {
   readonly latest_resuming_message_at: string | null;
+  readonly usage_limit_failure_recorded: number;
 };
 
 type ShellRunItemCountRow = {
@@ -9842,7 +9845,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   )
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
-              ) AS latest_resuming_message_at
+              ) AS latest_resuming_message_at,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items failure
+                -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
+                WHERE failure.thread_id = t.thread_id
+                  AND failure.type = 'error' AND failure.status = 'failed'
+                  AND CASE WHEN json_valid(failure.payload_json) THEN
+                    json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
+                    ELSE 0 END
+              ) AS usage_limit_failure_recorded
             FROM orchestration_v2_projection_threads t
             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
               SELECT latest.run_id FROM orchestration_v2_projection_runs latest
@@ -9968,6 +9980,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     row.latest_resuming_message_at === null
                       ? null
                       : DateTime.makeUnsafe(row.latest_resuming_message_at),
+                  usageLimitFailureRecorded: row.usage_limit_failure_recorded === 1,
                   activityRunStatus: null,
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,

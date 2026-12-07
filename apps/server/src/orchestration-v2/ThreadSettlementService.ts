@@ -76,7 +76,16 @@ function latestMillis(values: ReadonlyArray<number | null>): number | null {
   return latest;
 }
 
-function threadActivityAtMs(thread: ProjectionStore.ProjectionSettlementCandidate): number {
+function threadActivityAtMs(
+  thread: Pick<
+    ProjectionStore.ProjectionSettlementCandidate,
+    | "latestUserMessageAt"
+    | "latestRunRequestedAt"
+    | "latestRunStartedAt"
+    | "latestRunCompletedAt"
+    | "createdAt"
+  >,
+): number {
   return (
     latestMillis([
       toMillis(thread.latestUserMessageAt),
@@ -187,7 +196,10 @@ function pullRequestSettles(
 }
 
 export function isAutoSettlementCandidate(
-  thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "latestResumingMessageAt">,
+  thread: Omit<
+    ProjectionStore.ProjectionSettlementCandidate,
+    "latestResumingMessageAt" | "usageLimitFailureRecorded"
+  >,
   nowMs: number,
 ): boolean {
   if (thread.archivedAt !== null || thread.settledOverride !== null) return false;
@@ -243,7 +255,7 @@ function limitRecoveryArmHoldsSettlement(
 }
 
 export function resolveAutoSettlementAt(input: {
-  readonly thread: ProjectionStore.ProjectionSettlementCandidate;
+  readonly thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "usageLimitFailureRecorded">;
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
   readonly autoSettleAfterDays: number | null;
@@ -375,10 +387,17 @@ export const make = Effect.gen(function* () {
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
-  // The settlement candidate carries no failure class, so read the thread shell before settling.
+  // The settlement candidate carries no failure class, so a thread with a usage-limit failure on
+  // record reads its shell before settling. Without one, recovery can never hold it.
   const limitRecoveryPending = Effect.fn("ThreadSettlementServiceV2.limitRecoveryPending")(
-    function* (threadId: ThreadId) {
-      const current = yield* projections.getThreadShell(threadId);
+    function* (
+      thread: Pick<
+        ProjectionStore.ProjectionSettlementCandidate,
+        "id" | "usageLimitFailureRecorded"
+      >,
+    ) {
+      if (!thread.usageLimitFailureRecorded) return false;
+      const current = yield* projections.getThreadShell(thread.id);
       if (current === null) return false;
       const armHolds = limitRecoveryArmHoldsSettlement(
         current,
@@ -430,7 +449,7 @@ export const make = Effect.gen(function* () {
         if (isDelegatedAppThread(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
-          if (yield* limitRecoveryPending(thread.id)) return null;
+          if (yield* limitRecoveryPending(thread)) return null;
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.
@@ -460,7 +479,7 @@ export const make = Effect.gen(function* () {
         if (settledAt === null) return thread;
         // A terminal still running a program keeps its thread open; a later sweep settles it.
         if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
-        if (yield* limitRecoveryPending(thread.id)) return null;
+        if (yield* limitRecoveryPending(thread)) return null;
         const uuid = yield* random.uuidV4();
         yield* orchestrator.dispatch({
           type: "thread.auto-settle",

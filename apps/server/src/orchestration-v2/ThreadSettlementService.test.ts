@@ -517,6 +517,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   const snapshots = yield* Ref.make(options.snapshot);
   const snapshotReadCount = yield* Ref.make(0);
   const snapshotReads = yield* Queue.unbounded<number>();
+  const shellReads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const candidateReads = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
   const settings = yield* Ref.make(options.settings ?? DEFAULT_SERVER_SETTINGS);
   const settingsReadCount = yield* Ref.make(0);
@@ -628,7 +629,8 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getThreadShell: (threadId) =>
-        Ref.get(snapshots).pipe(
+        Ref.update(shellReads, (reads) => [...reads, threadId]).pipe(
+          Effect.andThen(Ref.get(snapshots)),
           Effect.map(
             (snapshot) => snapshot.threads.find((thread) => thread.id === threadId) ?? null,
           ),
@@ -642,9 +644,13 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
             options.projections?.getSettlementCandidates(threadId) ??
               Ref.get(snapshots).pipe(
                 Effect.map((snapshot) =>
-                  threadId === undefined
+                  (threadId === undefined
                     ? snapshot.threads
-                    : snapshot.threads.filter((thread) => thread.id === threadId),
+                    : snapshot.threads.filter((thread) => thread.id === threadId)
+                  ).map((thread) => ({
+                    ...thread,
+                    usageLimitFailureRecorded: thread.lastErrorClass === "usage_limit",
+                  })),
                 ),
               ),
           ),
@@ -732,6 +738,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     settingsReadCount,
     snapshotReads,
     candidateReads,
+    shellReads,
     commands,
     branchCalls,
     summaryCalls,
@@ -958,6 +965,30 @@ describe("ThreadSettlementServiceV2 worker", () => {
           );
         }).pipe(Effect.provide(fixture.layer));
       }),
+  );
+
+  it.effect("settles ordinary threads without full shell reads while recovery stays armed", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const ordinary = Array.from({ length: 9 }, (_, index) => makeThread(`idle-${index}`));
+      const limited = usageLimitedMergedThread(Date.parse(NOW) + 60 * 60 * 1_000);
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([...ordinary, limited]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoSettleAfterDays: 3,
+          autoResumeLimitedThreads: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        const settled = (yield* Ref.get(fixture.commands)).map((command) => command.threadId);
+        expect(settled.toSorted()).toEqual(ordinary.map((thread) => thread.id).toSorted());
+        const reads = yield* Ref.get(fixture.shellReads);
+        expect(reads.filter((id) => ordinary.some((thread) => thread.id === id))).toEqual([]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
   );
 
   it.effect("settles a merged usage-limited thread when limit recovery will not resume it", () =>
@@ -1333,6 +1364,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         expect(recoverable.some((row) => row.id === child.id)).toBe(!shouldSettle);
         const candidates = yield* store.getSettlementCandidates(child.id);
         expect(candidates.map((candidate) => candidate.id)).toEqual([child.id]);
+        expect(candidates[0]?.usageLimitFailureRecorded).toBe(true);
         const fixture = yield* makeHarness({
           snapshot: makeSnapshot([]),
           projections: store,
