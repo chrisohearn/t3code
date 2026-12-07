@@ -643,14 +643,15 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           Effect.andThen(
             options.projections?.getSettlementCandidates(threadId) ??
               Ref.get(snapshots).pipe(
-                Effect.map((snapshot) =>
-                  (threadId === undefined
-                    ? snapshot.threads
-                    : snapshot.threads.filter((thread) => thread.id === threadId)
-                  ).map((thread) => ({
-                    ...thread,
-                    usageLimitFailureRecorded: thread.lastErrorClass === "usage_limit",
-                  })),
+                Effect.map(
+                  (snapshot): ReadonlyArray<ProjectionStore.ProjectionSettlementCandidate> =>
+                    (threadId === undefined
+                      ? snapshot.threads
+                      : snapshot.threads.filter((thread) => thread.id === threadId)
+                    ).map((thread) => ({
+                      ...thread,
+                      usageLimitFailureRecorded: thread.lastErrorClass === "usage_limit",
+                    })),
                 ),
               ),
           ),
