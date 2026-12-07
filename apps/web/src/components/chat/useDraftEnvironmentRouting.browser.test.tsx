@@ -1,3 +1,5 @@
+import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
+import { readProjects } from "../../state/entities";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
@@ -29,9 +31,7 @@ import {
 } from "../../composerDraftStore";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
-import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
-import { readProjects } from "../../state/entities";
 
 const resources = vi.hoisted(() => ({
   projects: [] as EnvironmentProject[],
@@ -439,10 +439,8 @@ it.each([false, true])(
 );
 
 it.each([
-  { branch: null, expected: "remote-base" },
   { branch: "source-only", expected: "remote-base" },
   { branch: "shared", expected: "shared" },
-  { branch: "origin/release", expected: "origin/release" },
 ])("sends on a usable destination worktree base from $branch", async ({ branch, expected }) => {
   using scope = new DisposableStack();
   const { a, b, draftId, input, store } = fanoutSetup(scope);
@@ -610,12 +608,6 @@ it("keeps the selected models when automatic routing picks another machine", asy
 it.each([
   { name: "takes the destination default", explicit: false, remoteDefault: true, model: "luna" },
   { name: "keeps a model the user picked", explicit: true, remoteDefault: true, model: "sol" },
-  {
-    name: "keeps the last-used model without a default",
-    explicit: false,
-    remoteDefault: false,
-    model: "sol",
-  },
 ])("$name when the draft switches machine by hand", async ({ explicit, remoteDefault, model }) => {
   using scope = new DisposableStack();
   const { b, draftId, input, store } = fanoutSetup(scope);

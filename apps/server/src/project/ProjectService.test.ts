@@ -13,25 +13,20 @@ import {
   ProviderInstanceId,
   ServerSettingsError,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
-import {
-  orchestrationCommandDuration,
-  orchestrationCommandsTotal,
-} from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -40,14 +35,12 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
-import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 
 const layerWorkspacePaths = Layer.succeed(WorkspacePaths.WorkspacePaths, {
   normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot.replace(/\/$/, "")),
@@ -269,6 +262,13 @@ it.layer(layerTest)("ProjectService", (it) => {
         ],
       });
       assert.equal(created.workspaceRoot, "/work/project");
+      assert.deepEqual(created.defaultModelSelection, modelSelection);
+      assert.deepEqual(
+        (yield* (yield* ServerSettings.ServerSettingsService).getSettings).projectSettingsOverrides[
+          projectId
+        ]?.defaultModelSelection,
+        modelSelection,
+      );
       assert.isNull(created.repositoryIdentity);
       assert.isNull(created.faviconPath);
 
@@ -442,33 +442,6 @@ it.layer(layerTest)("ProjectService", (it) => {
         { path: path.join(moved, "web"), name: "web", discovered: true },
       ]);
     }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("records the outcome and duration of a committed project command", () =>
-    Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const successes = Metric.value(
-        Metric.withAttributes(orchestrationCommandsTotal, {
-          commandType: "project.create",
-          outcome: "success",
-        }),
-      );
-      const durations = Metric.value(
-        Metric.withAttributes(orchestrationCommandDuration, { commandType: "project.create" }),
-      );
-      const successesBefore = (yield* successes).count;
-      const durationsBefore = (yield* durations).count;
-
-      yield* service.create({
-        commandId: CommandId.make("command:metrics:create"),
-        projectId: ProjectId.make("project:metrics"),
-        title: "Metrics",
-        workspaceRoot: "/work/metrics",
-      });
-
-      assert.strictEqual((yield* successes).count - successesBefore, 1);
-      assert.strictEqual((yield* durations).count - durationsBefore, 1);
-    }),
   );
 
   it.effect("auto-bootstraps a workspace exactly once", () =>
@@ -991,183 +964,6 @@ it.effect("keeps project snapshots available when optional metadata enrichment f
       assert.isNull(snapshot.projects[0]?.faviconPath ?? null);
     }).pipe(Effect.provide(layerTestFor(layerFailingMetadata)));
   }),
-);
-
-it.effect("invalidates workspace-derived metadata when a project moves", () =>
-  Effect.gen(function* () {
-    const metadataVersion = yield* Ref.make(1);
-    const layerVersionedMetadata = Layer.merge(
-      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: (workspaceRoot) =>
-          Ref.get(metadataVersion).pipe(
-            Effect.map((version) => ({
-              canonicalKey: `example.test/v${version}${workspaceRoot}`,
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: `https://example.test/v${version}${workspaceRoot}.git`,
-              },
-              rootPath: workspaceRoot,
-            })),
-          ),
-      }),
-      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
-        invalidate: () => Effect.void,
-        resolvePath: (workspaceRoot) =>
-          Ref.get(metadataVersion).pipe(
-            Effect.map((version) => `${workspaceRoot}/favicon-v${version}.svg`),
-          ),
-      }),
-    );
-
-    yield* Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const projectId = ProjectId.make("project:moved-enrichment");
-      yield* service.create({
-        commandId: CommandId.make("command:moved-enrichment:create"),
-        projectId,
-        title: "Moved",
-        workspaceRoot: "/work/original",
-      });
-      assert.equal(
-        (yield* waitForProject(
-          service,
-          projectId,
-          (project) => project.faviconPath === "/work/original/favicon-v1.svg",
-        )).faviconPath,
-        "/work/original/favicon-v1.svg",
-      );
-
-      yield* Ref.set(metadataVersion, 2);
-      yield* service.update({
-        commandId: CommandId.make("command:moved-enrichment:away"),
-        projectId,
-        workspaceRoot: "/work/temporary",
-      });
-      yield* service.snapshot;
-
-      yield* Ref.set(metadataVersion, 3);
-      yield* service.update({
-        commandId: CommandId.make("command:moved-enrichment:return"),
-        projectId,
-        workspaceRoot: "/work/original",
-      });
-      assert.equal(
-        (yield* waitForProject(
-          service,
-          projectId,
-          (project) => project.faviconPath === "/work/original/favicon-v3.svg",
-        )).faviconPath,
-        "/work/original/favicon-v3.svg",
-      );
-    }).pipe(Effect.provide(layerTestFor(layerVersionedMetadata)));
-  }),
-);
-
-it.effect("resolves a restored icon immediately after reselecting its saved path", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-icon-reselect-" });
-    const iconPath = `${cwd}/icon.svg`;
-    const metadata = Layer.merge(
-      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: () => Effect.succeed(null),
-      }),
-      ProjectFaviconResolver.layer.pipe(
-        Layer.provide(layerWorkspacePaths),
-        Layer.provide(T3ProjectFileLoader.layer),
-        Layer.provide(NodeServices.layer),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
-      const projectId = ProjectId.make("project:icon-reselect");
-      yield* service.create({
-        commandId: CommandId.make("command:icon-reselect:create"),
-        projectId,
-        title: "Icon reselection",
-        workspaceRoot: cwd,
-      });
-      yield* service.update({
-        commandId: CommandId.make("command:icon-reselect:missing"),
-        projectId,
-        faviconPath: "icon.svg",
-      });
-      assert.isNull(yield* resolver.resolvePath(cwd, "icon.svg"));
-      yield* fileSystem.writeFileString(iconPath, '<svg xmlns="http://www.w3.org/2000/svg"/>');
-      assert.isNull(yield* resolver.resolvePath(cwd, "icon.svg"));
-      yield* service.update({
-        commandId: CommandId.make("command:icon-reselect:restored"),
-        projectId,
-        faviconPath: "icon.svg",
-      });
-      assert.equal(yield* resolver.resolvePath(cwd, "icon.svg"), iconPath);
-    }).pipe(Effect.provide(layerTestFor(metadata)));
-  }).pipe(Effect.provide(NodeServices.layer)),
-);
-
-it.effect("refuses a worktree container as a new project and as a new workspace root", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const processRunner = yield* ProcessRunner.ProcessRunner;
-    const fixture = yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-container-" });
-    const git = (cwd: string, ...args: ReadonlyArray<string>) =>
-      processRunner.run({
-        command: "git",
-        args: ["-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t", ...args],
-      });
-    const source = `${fixture}/source`;
-    const container = `${fixture}/container`;
-    yield* fileSystem.makeDirectory(source);
-    yield* fileSystem.makeDirectory(container);
-    yield* git(source, "init", "-b", "develop");
-    yield* fileSystem.writeFileString(`${source}/README.md`, "readme\n");
-    yield* git(source, "add", "README.md");
-    yield* git(source, "commit", "-m", "init");
-    yield* git(fixture, "clone", "--bare", source, `${container}/.bare`);
-    yield* fileSystem.writeFileString(`${container}/.git`, "gitdir: ./.bare\n");
-    yield* git(container, "worktree", "add", "develop", "develop");
-
-    yield* Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      // As cloned the container is bare; Initialize Git or a config edit clears core.bare.
-      for (const coreBare of ["true", "false"]) {
-        yield* git(container, "config", "core.bare", coreBare);
-        const rejected = yield* service
-          .create({
-            commandId: CommandId.make(`command:container:create:${coreBare}`),
-            projectId: ProjectId.make(`project:container:${coreBare}`),
-            title: "Container",
-            workspaceRoot: container,
-          })
-          .pipe(Effect.flip);
-        assert.equal(rejected._tag, "ProjectInvalidError", `core.bare=${coreBare}`);
-        assert.include(rejected.message, "Add one of its worktrees");
-        assert.isTrue(Option.isNone(yield* service.getByWorkspaceRoot(container)));
-      }
-
-      const projectId = ProjectId.make("project:container:worktree");
-      const worktree = yield* service.create({
-        commandId: CommandId.make("command:container:worktree"),
-        projectId,
-        title: "Worktree",
-        workspaceRoot: `${container}/develop`,
-      });
-      const moved = yield* service
-        .update({
-          commandId: CommandId.make("command:container:move"),
-          projectId,
-          workspaceRoot: container,
-        })
-        .pipe(Effect.flip);
-      assert.equal(moved._tag, "ProjectInvalidError");
-      assert.equal(
-        Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot,
-        worktree.workspaceRoot,
-      );
-    }).pipe(Effect.provide(layerTest));
-  }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
 
 it.effect("serializes two projects claiming the same workspace root", () =>

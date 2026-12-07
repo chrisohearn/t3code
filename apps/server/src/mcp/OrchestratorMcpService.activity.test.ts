@@ -51,16 +51,16 @@ const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
 
+const codexDriver = ProviderDriverKind.make("codex");
 const environmentId = EnvironmentId.make("environment-mcp-orchestrator-detail");
 const projectId = ProjectId.make("project-mcp-orchestrator-detail");
+const childRunId = RunId.make("run-mcp-child");
 const parentThreadId = ThreadId.make("thread-mcp-orchestrator-parent");
 const childThreadId = ThreadId.make("thread-mcp-orchestrator-child");
 const activeRunId = RunId.make("run-mcp-active");
 const cancelledRunId = RunId.make("run-mcp-cancelled");
-const childRunId = RunId.make("run-mcp-child");
 const taskId = NodeId.make("node-mcp-task-1");
 const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
-const codexDriver = ProviderDriverKind.make("codex");
 
 const customCodexInstanceId = ProviderInstanceId.make("codex-custom-workspace");
 const parentInstanceId = ProviderInstanceId.make("codex");
@@ -132,8 +132,17 @@ function makeRun(input: {
   };
 }
 
-it("readThread preserves caller access errors and prefers activity-run status over a newer cancelled queued run", async () => {
+it("readThread preserves caller access errors and matches shell status and latestRunId", async () => {
   let callerUnavailable = false;
+  let shellState: Pick<
+    OrchestrationV2ThreadShell,
+    "status" | "latestRunId" | "activeRunId" | "activityRunStatus"
+  > = {
+    status: "running",
+    latestRunId: activeRunId,
+    activeRunId,
+    activityRunStatus: "running",
+  };
   let pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"] = [
     {
       taskId: "task-subagent",
@@ -222,6 +231,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
                     ? ({
                         ...projection.thread,
                         visibleItemCount: 0,
+                        ...shellState,
                         pinnedAt: now,
                         blockedOnThreadWait: true,
                         pendingBackgroundTasks,
@@ -256,7 +266,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const result = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(result.thread.status).toBe("running");
-    expect(result.thread.latestRunId).toBe(cancelledRunId);
+    expect(result.thread.latestRunId).toBe(activeRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
     expect(result.thread.pinned).toBe(true);
     expect(result.thread.blockedOnThreadWait).toBe(true);
@@ -286,24 +296,67 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(newestPage.thread.pullRequests?.map((link) => link.number)).toEqual([2, 8, 7, 6, 5]);
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "waiting" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
     });
+    shellState = {
+      status: "waiting",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: "waiting",
+    };
+    const waitingRun = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    expect(waitingRun.thread.status).toBe("waiting");
+    expect(waitingRun.thread.latestRunId).toBe(activeRunId);
+    expect(waitingRun.thread.activeRunId).toBe(activeRunId);
+
+    Object.assign(projection, {
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "completed" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
+    });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const awaiting = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(awaiting.thread.status).toBe("waiting");
+    expect(awaiting.thread.latestRunId).toBe(activeRunId);
 
     Object.assign(projection, {
       runs: [makeRun({ id: activeRunId, ordinal: 1, status: "failed" })],
     });
+    shellState = {
+      status: "failed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const failed = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(failed.thread.status).toBe("failed");
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" })],
     });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     // An unawaited command (a dev server) does not hold the thread once its turn ends.
     pendingBackgroundTasks = [{ taskId: "dev-server", kind: "command" }];
-    const released = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    const released = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      runLimit: 1,
+    });
     expect(released.thread.status).toBe("completed");
+    expect(released.thread.latestRunId).toBe(activeRunId);
 
     callerUnavailable = true;
     const denied = yield* service
@@ -453,6 +506,19 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
         });
       }
     }
+    for (const [maxCharsPerItem, expected] of [
+      [1, { text: "😀", textTruncated: true, nextTextOffset: 3 }],
+      [5, { text: "😀bc", textTruncated: false, nextTextOffset: null }],
+    ] as const) {
+      const midPair = yield* service.readThread(makeScope(), {
+        threadId: parentThreadId,
+        view: "activity",
+        itemId,
+        textOffset: 2,
+        maxCharsPerItem,
+      });
+      expect(midPair.items[0]).toMatchObject(expected);
+    }
     const first = yield* service.readThread(makeScope(), {
       threadId: parentThreadId,
       view: "activity",
@@ -464,6 +530,10 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
     });
     expect(first.items).toHaveLength(10);
     expect(first).toMatchObject({ nextPosition: 9, hasMore: true });
+    const { items: _firstItems, ...firstEnvelope } = first;
+    const firstHint = JSON.stringify(firstEnvelope);
+    expect(firstHint).toContain("maxCharsPerItem");
+    expect(firstHint).toContain("textOffset");
 
     const webhookTool = yield* service.readThread(makeScope(), {
       threadId: parentThreadId,
