@@ -2,6 +2,15 @@ import * as Predicate from "effect/Predicate";
 import type * as SchemaAST from "effect/SchemaAST";
 import { Tool } from "effect/ai";
 
+declare module "effect/Schema" {
+  namespace Annotations {
+    interface Annotations {
+      /** On an optional tool parameter: `null` means something other than omitting it, so advertise it. */
+      readonly advertiseNull?: boolean | undefined;
+    }
+  }
+}
+
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
 

@@ -212,6 +212,7 @@ function setup(scope: DisposableStack) {
           label: id,
           displayUrl: null,
           relayManaged: false,
+          pinned: false,
           entry: {
             target: new PrimaryConnectionTarget({
               environmentId: id,

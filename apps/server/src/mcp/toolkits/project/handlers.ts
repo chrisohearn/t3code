@@ -1,6 +1,7 @@
 import * as RepositoryEvidence from "../../../project/ProjectRepositoryEvidence.ts";
 import * as ThreadLaunchMcp from "../../ThreadLaunchMcpService.ts";
 import {
+  linkOriginIsFenced,
   OrchestratorMcpFailure,
   ProjectId,
   type Project as ProjectRecord,
@@ -200,8 +201,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           bundle === undefined
             ? undefined
             : handoffs.applyBundle({
+                projectId: input.projectId,
                 repoRoot: project.workspaceRoot,
                 handoffId: input.source.handoffId,
+                fenced: linkOrigin !== undefined && linkOriginIsFenced(linkOrigin),
                 bundle,
                 uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
               });

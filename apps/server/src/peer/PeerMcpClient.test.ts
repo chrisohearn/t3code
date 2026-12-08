@@ -23,6 +23,7 @@ import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -51,6 +52,11 @@ const toolkit = Toolkit.make(
   }),
 );
 
+/** The calling environment, as the mocked links see it. */
+const layerHere = Layer.mock(ServerEnvironment.ServerEnvironment)({
+  getDescriptor: Effect.succeed(descriptorOf("environment-a", "A")),
+});
+
 /** One `probe` call to a linked peer at a remote address, answered by `http`. */
 const probeThrough = Effect.fn(function* (
   http: HttpClient.HttpClient,
@@ -62,6 +68,7 @@ const probeThrough = Effect.fn(function* (
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(HttpClient.HttpClient, http),
+          layerHere,
           Layer.mock(PeerLinks.PeerLinks)({
             resolve: () =>
               Effect.succeed({
@@ -370,6 +377,7 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(HttpClient.HttpClient, http),
+            layerHere,
             Layer.mock(PeerLinks.PeerLinks)({
               resolve: () =>
                 Effect.succeed({

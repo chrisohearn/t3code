@@ -71,6 +71,10 @@ in a new thread's model picker to add or remove them. A regular click returns to
 single model. Choose a base branch and send. Each selection starts a separate thread
 and worktree while you stay in the new thread composer. This requires a Git project.
 
+In an existing idle thread, the same shortcut sends your message and opens the next
+thread in the list. After the last thread, it opens a new thread. If your send
+shortcut already requires `Cmd/Ctrl+Enter`, add `Shift`.
+
 ## Move a thread on the same machine
 
 Choose **Move to project…** from an idle thread's menu or the command palette. The thread keeps its conversation and link. The next message runs in the destination project folder. Files stay in the folder where you left them.
@@ -413,6 +417,10 @@ A side chat works in the same folder as the thread and starts with the permissio
 model, and reasoning level shown in the thread's composer, including for its first
 reply. Change them for an individual side chat in its composer. Later changes to the
 parent do not change existing side chats.
+
+To ask about one passage, select text in an assistant message and click **Ask in side
+chat**. A new side chat opens with the selection quoted in its composer. Nothing is
+sent until you send it, and the parent thread's draft stays as it is.
 
 To use what you learned, choose **Add to chat** at the top of the side chat, or type
 `@` and a word from its title in the thread's composer. The thread's message gets a
