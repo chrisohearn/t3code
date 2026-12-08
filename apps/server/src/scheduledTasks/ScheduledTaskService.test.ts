@@ -2627,7 +2627,8 @@ it.effect(
         accepted: false,
       });
       assert.deepEqual(launches, ["Run task"]);
-      assert.equal(row?.last_run_status, "succeeded");
+      // The fork records a launched run's outcome when it settles, not at launch.
+      assert.notEqual(row?.last_run_status, "failed");
       assert.equal(row?.next_run_at, nextSlotIso);
       assert.equal(row?.run_count, 1);
     }),

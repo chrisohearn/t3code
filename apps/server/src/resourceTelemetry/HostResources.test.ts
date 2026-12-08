@@ -151,7 +151,17 @@ const mockedHost = (
         layerConfig,
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() => Effect.die("Unexpected HostResources subprocess")),
+          ChildProcessSpawner.make(() =>
+            platform === "win32"
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "ChildProcess",
+                    method: "spawn",
+                  }),
+                )
+              : Effect.die("Unexpected HostResources subprocess"),
+          ),
         ),
       ),
     ),
