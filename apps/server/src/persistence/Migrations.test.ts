@@ -122,7 +122,7 @@ describe("runMigrations", () => {
       );
       assert.isNull(yield* Ref.get(current));
       assert.deepStrictEqual(yield* history, migrationManifest);
-      assert.equal(migrationManifest.at(-1)?.[0], 130);
+      assert.equal(migrationManifest.at(-1)?.[0], 133);
       assert.isAbove(yield* v2TableCount, 0);
 
       // query_only rejects BEGIN IMMEDIATE, which CLI startup would otherwise take on the live database.
