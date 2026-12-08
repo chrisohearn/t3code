@@ -149,10 +149,23 @@ else
   sync_branch="sync/upstream-$stamp"
   git -C "$SOURCE" worktree add -q -b "$sync_branch" "$wt" "origin/$BRANCH"
 fi
-cleanup() { [[ -n "${keep_worktree:-}" ]] || git -C "$SOURCE" worktree remove --force "$wt" 2>/dev/null || true; }
+cleanup() {
+  # The preflight CLI is unpacked into a fresh tmp.* dir under the run's log folder (about 0.5 GiB each).
+  # Remove it on every exit, including fail and dry run, so runs do not pile up extracted releases.
+  if [[ -n "${tmp_cli:-}" && -d "$tmp_cli" ]]; then rm -rf -- "$tmp_cli"; fi
+  [[ -n "${keep_worktree:-}" ]] || git -C "$SOURCE" worktree remove --force "$wt" 2>/dev/null || true
+}
 trap cleanup EXIT
 cd "$wt"
 logs=$(mktemp -d -p "$cache/logs" "$stamp-XXXX")
+# Retention: drop run log folders older than UPSTREAM_SYNC_LOG_KEEP_DAYS (default 14). Only our own
+# timestamped run folders (YYYYmmdd-HHMM-XXXX) are considered, never the current one.
+log_keep_days=${UPSTREAM_SYNC_LOG_KEEP_DAYS:-14}
+if [[ "$log_keep_days" =~ ^[0-9]+$ ]] && (( log_keep_days > 0 )); then
+  find "$cache/logs" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+    -regex '.*/[0-9]{8}-[0-9]{4}-[A-Za-z0-9]{4}' ! -path "$logs" -mtime +"$log_keep_days" \
+    -exec rm -rf -- {} + 2>/dev/null || true
+fi
 if [[ "$release_only" == 1 ]]; then
   upstream_name="nothing (release-only retry)"
   log "release-only: $skip_reason; not merging upstream; logs in $logs"
