@@ -158,6 +158,8 @@ const mockedHost = (
   );
 };
 
+const linuxHost = (files: Record<string, ReadonlyArray<string>>) => mockedHost(files);
+
 const read = Effect.gen(function* () {
   const host = yield* HostResources.HostResources;
   const fiber = yield* Effect.forkChild(host.read);

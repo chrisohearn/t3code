@@ -761,7 +761,7 @@ export const layer: Layer.Layer<
       const deliveredAttemptIds = new Set(
         projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
       );
-      const slashCommandMessageIds = new Set(
+      const handoffSlashCommandMessageIds = new Set(
         projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
       );
       const keptAcceptedRunsAfter = (ordinal: number) => {
@@ -811,7 +811,7 @@ export const layer: Layer.Layer<
         isRewoundBoundaryHandoff &&
         firstHandoff.delivery === undefined &&
         keptAcceptedAfterFirstHandoff.every((source) =>
-          slashCommandMessageIds.has(source.userMessageId),
+          handoffSlashCommandMessageIds.has(source.userMessageId),
         )
           ? firstHandoff
           : undefined;
@@ -842,7 +842,7 @@ export const layer: Layer.Layer<
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Slash command turns defer history to the next turn.
-                    slashCommandMessageIds.has(source.userMessageId))),
+                    handoffSlashCommandMessageIds.has(source.userMessageId))),
             )));
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&

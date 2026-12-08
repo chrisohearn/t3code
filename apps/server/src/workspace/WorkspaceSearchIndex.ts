@@ -1817,7 +1817,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         : undefined;
     if (wordQuery !== undefined) {
       const typed = yield* runSearch(input.query, input.limit, "grep", () =>
-        finder.grepAsync(searchQuery, {
+        finder.call("grepAsync", searchQuery, {
           mode: "regex",
           smartCase: false,
           maxMatchesPerFile: 1,
@@ -1932,7 +1932,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           confirmationQuery === searchQuery
             ? result
             : yield* runSearch(input.query, input.limit, "grep", () =>
-                finder.grepAsync(confirmationQuery, {
+                finder.call("grepAsync", confirmationQuery, {
                   mode: "regex",
                   smartCase: false,
                   maxMatchesPerFile: Math.min(CONTENT_SEARCH_MAX_MATCHES_PER_FILE, rawPageSize) + 1,

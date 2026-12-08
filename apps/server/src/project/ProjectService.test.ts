@@ -270,10 +270,7 @@ it.effect("a retry finishes saving project actions after a settings write failur
     assert.deepEqual(resolveProjectScripts(yield* settings.getSettings, retried), scripts);
   }).pipe(
     Effect.provide(
-      Layer.merge(
-        layerProjectServiceDependencies,
-        ServerSettings.layerTest({ projectSettingsFolded: true }),
-      ),
+      layerProjectServiceDependencies(ServerSettings.layerTest({ projectSettingsFolded: true })),
     ),
   ),
 );
@@ -1233,7 +1230,7 @@ it.effect("bumps topologyRevision even when interrupted after a durable project 
       workspaceRoot: "/work/interrupted-create",
     });
     assert.equal(yield* service.topologyRevision, 1);
-  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+  }).pipe(Effect.provide(layerProjectServiceDependencies())),
 );
 
 it.effect(
@@ -1353,5 +1350,5 @@ it.effect(
         projectId,
       });
       assert.equal(yield* service.topologyRevision, 3);
-    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+    }).pipe(Effect.provide(layerProjectServiceDependencies())),
 );

@@ -3448,7 +3448,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 coveredRuns.map((run) => run.id),
               )
             : {
-                items: yield* readHandoffItems(
+                items: yield* readProviderSwitchItems(
                   threadId,
                   coveredRuns.map((run) => run.id),
                 ),
@@ -3486,7 +3486,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     : []),
                   ...coveredItems.items,
                 ],
-                ...(coveredItems.standingItemId === undefined
+                ...(!("standingItemId" in coveredItems) || coveredItems.standingItemId === undefined
                   ? {}
                   : { standingItemId: coveredItems.standingItemId }),
                 createdAt: now,
@@ -10797,7 +10797,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.failoverOfRunId,
             )
           : {
-              items: yield* readHandoffItems(
+              items: yield* readProviderSwitchItems(
                 command.threadId,
                 providerSwitchCoveredRuns.map((run) => run.id),
               ),
@@ -10861,7 +10861,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? "full_thread_summary"
                 : "delta_since_target_last_seen",
               items: providerSwitchItems,
-              ...(providerSwitchCovered.standingItemId === undefined
+              ...(!("standingItemId" in providerSwitchCovered) ||
+              providerSwitchCovered.standingItemId === undefined
                 ? {}
                 : { standingItemId: providerSwitchCovered.standingItemId }),
               runs: projection.runs,
